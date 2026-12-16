@@ -1,0 +1,63 @@
+name: Ghidra Decompile libmodmgr
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'scripts/ghidra_dump.py'
+      - '.github/workflows/decompile.yml'
+
+jobs:
+  decompile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 25
+        run: |
+          curl -sL "https://api.adoptium.net/v3/binary/latest/25/ga/linux/x64/jdk/hotspot/normal/eclipse" -o /tmp/jdk25.tar.gz
+          mkdir -p "$HOME/jdk25"
+          tar xzf /tmp/jdk25.tar.gz -C "$HOME/jdk25" --strip-components=1
+          echo "JAVA_HOME=$HOME/jdk25" >> $GITHUB_ENV
+          "$HOME/jdk25/bin/java" -version
+
+      - name: Setup Ghidra 12.2
+        run: |
+          curl -sL "https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip" -o /tmp/ghidra.zip
+          unzip -q /tmp/ghidra.zip -d "$HOME/ghidra"
+          GH=$(ls -d "$HOME"/ghidra/ghidra_* | head -1)
+          echo "GHIDRA_INSTALL_DIR=$GH" >> $GITHUB_ENV
+          ls "$GH/support/analyzeHeadless"
+
+      - name: Analyze dylib (headless full analysis)
+        run: |
+          mkdir -p "$HOME/ghproj"
+          "$GHIDRA_INSTALL_DIR/support/analyzeHeadless" "$HOME/ghproj" libmgr -import "$GITHUB_WORKSPACE/tools/libmodmgr.dylib" -analysisTimeoutPerFile 3600
+
+      - name: Install PyGhidra
+        run: |
+          python3 -m pip install --quiet --no-index -f "$GHIDRA_INSTALL_DIR/Ghidra/Features/PyGhidra/pypkg/dist" pyghidra
+          python3 -c "import pyghidra; print('pyghidra ok')"
+
+      - name: Dump decompiled pseudo-C
+        env:
+          GHIDRA_INSTALL_DIR: ${{ env.GHIDRA_INSTALL_DIR }}
+          JAVA_HOME: ${{ env.JAVA_HOME }}
+          PROJ_DIR: ${{ github.workspace }}/ghproj
+          PROJ_NAME: libmgr
+          PROG_PATH: /libmodmgr.dylib
+          OUT_PATH: ${{ github.workspace }}/decompiled.c
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/ghproj"
+          # project was created in $HOME/ghproj; point PROJ_DIR there instead
+          ls -la "$HOME/ghproj" || true
+          PROJ_DIR="$HOME/ghproj" python3 scripts/ghidra_dump.py
+          ls -lh decompiled.c
+
+      - name: Upload decompiled output
+        uses: actions/upload-artifact@v4
+        with:
+          name: libmodmgr-decompiled
+          path: decompiled.c
