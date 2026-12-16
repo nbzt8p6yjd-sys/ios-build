@@ -31,10 +31,23 @@ jobs:
           echo "GHIDRA_INSTALL_DIR=$GH" >> $GITHUB_ENV
           ls "$GH/support/analyzeHeadless"
 
+      - name: Download libmodmgr.dylib from release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download base -R "${{ github.repository }}" --pattern "libmodmgr.dylib.gz" -O /tmp/libmodmgr.dylib.gz
+          ls -lh /tmp/libmodmgr.dylib.gz
+          gunzip -c /tmp/libmodmgr.dylib.gz > "$GITHUB_WORKSPACE/libmodmgr.dylib"
+          ls -lh "$GITHUB_WORKSPACE/libmodmgr.dylib"
+
       - name: Analyze dylib (headless full analysis)
+        env:
+          GHIDRA_HEADLESS_MAXMEM: 8G
         run: |
           mkdir -p "$HOME/ghproj"
-          "$GHIDRA_INSTALL_DIR/support/analyzeHeadless" "$HOME/ghproj" libmgr -import "$GITHUB_WORKSPACE/tools/libmodmgr.dylib" -analysisTimeoutPerFile 3600
+          "$GHIDRA_INSTALL_DIR/support/analyzeHeadless" "$HOME/ghproj" libmgr \
+            -import "$GITHUB_WORKSPACE/libmodmgr.dylib" \
+            -analysisTimeoutPerFile 3600
 
       - name: Install PyGhidra
         run: |
@@ -43,17 +56,14 @@ jobs:
 
       - name: Dump decompiled pseudo-C
         env:
-          GHIDRA_INSTALL_DIR: ${{ env.GHIDRA_INSTALL_DIR }}
-          JAVA_HOME: ${{ env.JAVA_HOME }}
-          PROJ_DIR: ${{ github.workspace }}/ghproj
           PROJ_NAME: libmgr
           PROG_PATH: /libmodmgr.dylib
           OUT_PATH: ${{ github.workspace }}/decompiled.c
         run: |
-          mkdir -p "$GITHUB_WORKSPACE/ghproj"
-          # project was created in $HOME/ghproj; point PROJ_DIR there instead
-          ls -la "$HOME/ghproj" || true
-          PROJ_DIR="$HOME/ghproj" python3 scripts/ghidra_dump.py
+          export PROJ_DIR="$HOME/ghproj"
+          echo "PROJ_DIR=$PROJ_DIR"
+          ls "$PROJ_DIR" || true
+          python3 scripts/ghidra_dump.py
           ls -lh decompiled.c
 
       - name: Upload decompiled output
