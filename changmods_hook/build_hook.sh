@@ -15,23 +15,15 @@ clang $COMMON -c changmods.c -o changmods.o
 clang $COMMON -fobjc-arc -c changmods_hook.m -o changmods_hook.o
 
 # 3) 链接成一个 dylib
-#    用 -Wl,-needed-libraries 加 libmodmgr 依赖（保持原包加载顺序，确保 QKLoginVC 类已注册）
-STUB=$(mktemp /tmp/libmodmgr.XXXXXX.tbd)
-cat > "$STUB" <<'TBD'
---- !tapi-tbd
-tbd-version: 4
-targets: [ arm64-ios ]
-install-name: '@executable_path/libmodmgr.dylib'
-exports: []
-TBD
+#    不加 libmodmgr 静态依赖：hook 用 objc_getClass 运行时找类，
+#    主程序本身 LC_LOAD_DYLIB 了 libmodmgr，它必然先加载、类已注册。
 clang -arch arm64 -target arm64-apple-ios12.0 -isysroot "$SDK" \
   -dynamiclib \
   -framework Foundation \
   -install_name '@executable_path/Frameworks/ChangMods.dylib' \
   -undefined dynamic_lookup \
-  changmods.o changmods_hook.o "$STUB" \
+  changmods.o changmods_hook.o \
   -o ChangMods.dylib
-rm -f "$STUB"
 
 echo "=== built ==="
 file ChangMods.dylib
