@@ -1,0 +1,35 @@
+name: Build ChangMods login-hook dylib
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'changmods_hook/**'
+      - '.github/workflows/build-changmods-hook.yml'
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app
+
+      - name: Build ChangMods.dylib with login hook
+        run: |
+          cd changmods_hook
+          bash build_hook.sh
+
+      - name: Verify
+        run: |
+          cd changmods_hook
+          file ChangMods.dylib
+          lipo -info ChangMods.dylib
+          otool -L ChangMods.dylib
+          nm -gm ChangMods.dylib | grep -i hook || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: changmods-hook
+          path: changmods_hook/ChangMods.dylib
