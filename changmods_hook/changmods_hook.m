@@ -72,6 +72,8 @@ static NSDictionary *dstm_marker_of(NSString *leaf);
 static NSString *dstm_marker_name(NSString *leaf);
 static void dstm_link_mods_roots(void);
 static void dstm_register_mod_root(const char *tag);
+static int dstm_dat_magic_ok(NSString *path);
+static NSString *dstm_stage_dir(void);
 static void dstm_fetch_native_manifest(void);
 static void dstm_try_bundle_mods(const char *tag);
 
