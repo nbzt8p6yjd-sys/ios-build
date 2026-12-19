@@ -20,6 +20,7 @@ clang $COMMON -fobjc-arc -c changmods_hook.m -o changmods_hook.o
 clang -arch arm64 -target arm64-apple-ios12.0 -isysroot "$SDK" \
   -dynamiclib \
   -framework Foundation \
+  -lz \
   -install_name '@executable_path/Frameworks/ChangMods.dylib' \
   -undefined dynamic_lookup \
   changmods.o changmods_hook.o \
