@@ -43,7 +43,15 @@ static NSString *g_token = nil;
 extern int cm_install_sha_hook(void);
 extern int cm_sha_status(void);
 extern const char *cm_sha_diag(void);
+extern const char *cm_sha_brief(void);
 static int g_sha_logged_status = -999;
+
+/* v20 收割模式：置 1 时本 hook 完全不接管任何 mm:// 命令也不接管 UI，
+ * 让 libmodmgr 原生 夸克 auth_sync / issued daily_pass 流程自己跑完，把真 sk 装进
+ * 0xB5E2A0；我们只保留 _CC_SHA256 数据槽补丁（磁盘 NOP 后必须纠正 __text 哈希）
+ * 加一个定时快照，把 p32 / kmflg / vz / name 打出来。
+ * 拿到真 sk 后，v21 把这里改回 0 并把真 sk 交给云端 / dstm_seed_v5_session。 */
+#define DSTM_HARVEST 1
 static void dstm_log(NSString *fmt, ...);   /* 前向声明，定义见下方 */
 
 static void dstm_log_sha(const char *tag) {
@@ -808,11 +816,33 @@ static void dstm_patch_start_gate(void) {
     patched = 1;
 }
 
+static int g_harvest_n = 0;
+static void dstm_harvest_tick(void) {
+    dstm_log(@"[harvest %d] %s", ++g_harvest_n, cm_sha_brief());
+    if (g_harvest_n < 45) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ dstm_harvest_tick(); });
+    } else {
+        dstm_log(@"[harvest] done %d snapshots, log is ready to send back", g_harvest_n);
+    }
+}
+
 /* ---------------- 安装 hook ---------------- */
 static int g_install_tries = 0;
 static void dstm_install(void) {
     Class cls = objc_getClass("_SDLHostLayerViewController");
     if (!cls) return;
+#if DSTM_HARVEST
+    static int harvest_on = 0;
+    cm_install_sha_hook();
+    if (!harvest_on) {
+        harvest_on = 1;
+        dstm_log(@"HARVEST build: mm:// and UI fully native, keep sha slot patch + periodic snapshot");
+        dstm_log(@"[harvest 0] %s", cm_sha_brief());
+        dstm_harvest_tick();
+    }
+    return;
+#endif
     Method m = class_getInstanceMethod(cls, sel_registerName("handle:"));
     if (m && !g_orig_handle) {
         g_orig_handle = method_setImplementation(m, (IMP)dstm_handle);
