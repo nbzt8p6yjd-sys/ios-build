@@ -703,60 +703,8 @@ static int dstm_is_disabled_dir(NSString *dir) {
  * 证据：20:23:54 那次启动（3 个模组已装好、libmodmgr 侧 mod_adapt mods=3 / fastfs 93 entries）
  * 引擎仍报 [CHANG:source] 模组目录 ../mods/（外置）：0 个，
  * 而原版设备里同一个目录是 "workshop-3710782781" 且报 1 个。 */
-static NSInteger dstm_migrate_mod_dirs(void) {   /* v23b-marker */
-    NSArray *cat = g_catalog_cache;
-    NSString *root = dstm_mods_root();
-    NSFileManager *fm = [NSFileManager defaultManager];
-    if (!cat.count) { dstm_log(@"migrate: 尚无云端目录缓存，跳过（下次启动会再试）"); return 0; }
-    NSArray *all = [fm contentsOfDirectoryAtPath:root error:nil];
-    NSInteger moved = 0;
-    for (NSString *d in all) {
-        if ([d hasPrefix:@"."] || [d hasPrefix:@"workshop-"] || [d hasPrefix:@"ws-"]) continue;
-        if (!dstm_is_mod_dir(root, d)) continue;
-        for (id mo in cat) {
-            if (![mo isKindOfClass:[NSDictionary class]]) continue;
-            NSString *mn = [mo[@"name"] isKindOfClass:[NSString class]] ? mo[@"name"] : @"";
-            NSString *mi = [mo[@"id"] isKindOfClass:[NSString class]] ? mo[@"id"] : @"";
-            NSString *mu = [mo[@"u"] isKindOfClass:[NSString class]] ? mo[@"u"] : @"";
-            if (!mn.length || ![mn isEqualToString:d]) continue;
-            NSString *target = dstm_dir_name(mn, mi, mu, mi);
-            if (!target.length || [target isEqualToString:d]) break;
-            NSString *src = [root stringByAppendingPathComponent:d];
-            NSString *dstp = [root stringByAppendingPathComponent:target];
-            if ([fm fileExistsAtPath:dstp]) {
-                dstm_log(@"migrate 跳过「%@」：目标 %@ 已存在", d, target);
-                break;
-            }
-            NSError *e = nil;
-            if ([fm moveItemAtPath:src toPath:dstp error:&e]) {
-                moved++;
-                dstm_log(@"migrate: 「%@」 -> %@", d, target);
-            } else {
-                dstm_log(@"migrate 失败「%@」: %@", d, e.localizedDescription ?: @"?");
-            }
-            break;
-        }
-    }
-    return moved;
-}
 
 /* 启动前把 mods 目录的真实样子打出来，免得下次还要靠猜 */
-static void dstm_mods_diag(const char *tag) {
-    NSString *root = dstm_mods_root();
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSArray *all = [fm contentsOfDirectoryAtPath:root error:nil];
-    NSInteger nmods = 0, nws = 0;
-    NSMutableString *sample = [NSMutableString string];
-    for (NSString *d in all) {
-        if (!dstm_is_mod_dir(root, d)) continue;
-        nmods++;
-        int isws = ([d hasPrefix:@"workshop-"] || [d hasPrefix:@"ws-"]) ? 1 : 0;
-        if (isws) nws++;
-        if (sample.length < 200) [sample appendFormat:@" [%@]%d", d, isws];
-    }
-    dstm_log(@"[mods:%s] 条目=%lu 模组目录=%ld 工坊命名=%ld 样例:%@",
-             tag, (unsigned long)all.count, (long)nmods, (long)nws, sample);
-}
 
 static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
     NSArray *items = [msg[@"items"] isKindOfClass:[NSArray class]] ? msg[@"items"] : nil;
@@ -1090,6 +1038,59 @@ static void dstm_enable_mods_batch(id self, id cb, NSDictionary *m) {
 }
 
 /* 真正放行启动：迁移中文目录 -> 工坊目录、打印 mods 现状、纠正哈希、走原生管线 */
+/* v23：中文目录模组改名 + mods 现状快照。
+ * 证据：20:23:54 那次启动（3 个模组已装好、libmodmgr 侧 mod_adapt mods=3 / fastfs 93 entries）
+ * 引擎仍报 [CHANG:source] 模组目录 ../mods/（外置）：0 个；而原版设备同一目录叫
+ * "workshop-3710782781" 且报 1 个。所以引擎的 Lua 侧按工坊号目录名识别模组。
+ *
+ * 这两个函数刻意用外部链接（不加 static）：上一版它们作为 static 被整函数消除，
+ * 二进制里连字符串都没留下，无法从产物侧确认是否生效。 */
+NSInteger dstm_migrate_mod_dirs(void) {
+    NSArray *cat = g_catalog_cache;
+    NSString *root = dstm_mods_root();
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSInteger moved = 0;
+    if (!cat.count) { dstm_log(@"[migrate] 尚无云端目录缓存，跳过（下次启动再试）"); return 0; }
+    NSArray *all = [fm contentsOfDirectoryAtPath:root error:nil];
+    for (NSString *d in all) {
+        if ([d hasPrefix:@"."] || [d hasPrefix:@"workshop-"] || [d hasPrefix:@"ws-"]) continue;
+        if (!dstm_is_mod_dir(root, d)) continue;
+        for (id mo in cat) {
+            if (![mo isKindOfClass:[NSDictionary class]]) continue;
+            NSString *mn = [mo[@"name"] isKindOfClass:[NSString class]] ? mo[@"name"] : @"";
+            NSString *mi = [mo[@"id"] isKindOfClass:[NSString class]] ? mo[@"id"] : @"";
+            if (!mn.length || ![mn isEqualToString:d]) continue;
+            NSString *target = dstm_dir_name(mn, mi, mi, mi);
+            if (!target.length || [target isEqualToString:d]) break;
+            NSString *src = [root stringByAppendingPathComponent:d];
+            NSString *dstp = [root stringByAppendingPathComponent:target];
+            if ([fm fileExistsAtPath:dstp]) { dstm_log(@"[migrate] 跳过「%@」：目标 %@ 已存在", d, target); break; }
+            NSError *e = nil;
+            if ([fm moveItemAtPath:src toPath:dstp error:&e]) { moved++; dstm_log(@"[migrate] 「%@」 -> %@", d, target); }
+            else dstm_log(@"[migrate] 失败「%@」: %@", d, e.localizedDescription ?: @"?");
+            break;
+        }
+    }
+    return moved;
+}
+
+void dstm_mods_diag(const char *tag) {
+    NSString *root = dstm_mods_root();
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray *all = [fm contentsOfDirectoryAtPath:root error:nil];
+    NSInteger nmods = 0, nws = 0;
+    NSMutableString *sample = [NSMutableString string];
+    for (NSString *d in all) {
+        if (!dstm_is_mod_dir(root, d)) continue;
+        nmods++;
+        int isws = ([d hasPrefix:@"workshop-"] || [d hasPrefix:@"ws-"]) ? 1 : 0;
+        if (isws) nws++;
+        if (sample.length < 220) [sample appendString:[NSString stringWithFormat:@" [%@]%d", d, isws]];
+    }
+    dstm_log(@"[mods:%s] root 条目=%lu 模组目录=%ld 工坊命名=%ld 样例:%@",
+             tag, (unsigned long)all.count, (long)nmods, (long)nws, sample);
+}
+
 static void dstm_do_start(id self, id cb, const char *tag) {
     dstm_log(@"start ALLOWED (%@ day=%@ v=%ld) via %s", @"manifest", g_manifest_day,
              (long)g_manifest_version, tag);
