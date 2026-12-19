@@ -70,6 +70,7 @@ static NSDictionary *dstm_marker_of(NSString *leaf);
 static NSString *dstm_marker_name(NSString *leaf);
 static void dstm_link_mods_roots(void);
 static void dstm_fetch_native_manifest(void);
+static void dstm_try_bundle_mods(const char *tag);
 
 static void dstm_log_sha(const char *tag) {
     int st = cm_sha_status();
@@ -1232,6 +1233,55 @@ static NSString *dstm_marker_name(NSString *leaf) {
  * 这是 libmodmgr 唯一能解析的封装；v13~v23 我们往那里写的是自家 JSON（格式不对），
  * v24~v25 又干脆不写（文件缺失），两种都不是原版状态。服务端由 manifest_dat.py
  * 用逆向出的同一套 KDF 生成，已线上自测：验签通过、120 条、字段与原版一致。 */
+/* v27：引擎 chdir 到 <bundle>/data 后用相对路径 "../mods/" 扫外置模组
+ * （v26 实测 [path] getcwd = …/dontstarvetogether.app/data，且 ../mods access=-1）。
+ * 所以真正的落点是 app 包内的 <bundle>/mods，而不是 Data 容器。这里尝试把它建起来：
+ * 先整目录符号链；不行就建目录再逐个符号链每个模组；都失败也只打日志、不影响启动。 */
+static void dstm_try_bundle_mods(const char *tag) {
+    NSString *bundle = [[NSBundle mainBundle] bundlePath];
+    NSString *target = [bundle stringByAppendingPathComponent:@"mods"];
+    NSString *real = dstm_mods_root();
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if ([fm fileExistsAtPath:target]) {
+        NSString *tgt = [fm destinationOfSymbolicLinkAtPath:target error:nil];
+        dstm_log(@"[bundle:%s] mods 已存在 -> %@", tag, tgt ?: @"(real dir)");
+        return;
+    }
+    NSError *e1 = nil;
+    if ([fm createSymbolicLinkAtPath:target withDestinationPath:real error:&e1]) {
+        dstm_log(@"[bundle:%s] symlink OK %@", tag, target);
+    } else {
+        NSError *e2 = nil;
+        if (![fm createDirectoryAtPath:target withIntermediateDirectories:NO attributes:nil error:&e2]) {
+            dstm_log(@"[bundle:%s] 不可写 symlink=%@ mkdir=%@", tag,
+                     e1.localizedDescription ?: @"-", e2.localizedDescription ?: @"-");
+            return;
+        }
+        NSArray *all = [fm contentsOfDirectoryAtPath:real error:nil];
+        NSInteger linked = 0;
+        for (NSString *n in all) {
+            NSError *e3 = nil;
+            if ([fm createSymbolicLinkAtPath:[target stringByAppendingPathComponent:n]
+                         withDestinationPath:[real stringByAppendingPathComponent:n] error:&e3]) linked++;
+            else dstm_log(@"[bundle:%s] 逐条失败 %@: %@", tag, n, e3.localizedDescription ?: @"-");
+        }
+        dstm_log(@"[bundle:%s] 目录已建，逐条链接 %ld/%lu", tag, (long)linked, (unsigned long)all.count);
+    }
+    /* 用绝对路径复核目标确实存在，再看一个已知模组能不能命中 */
+    struct stat st0;
+    int dirOK = (stat([target UTF8String], &st0) == 0);
+    NSArray *now = [fm contentsOfDirectoryAtPath:target error:nil];
+    NSString *first = nil;
+    for (NSString *n in now) {
+        if ([n hasPrefix:@"workshop-"] || [n hasPrefix:@"ws-"]) { first = n; break; }
+    }
+    NSString *probe = first ? [target stringByAppendingPathComponent:
+                                [first stringByAppendingPathComponent:@"modinfo.lua"]] : nil;
+    dstm_log(@"[bundle:%s] 复核 stat=%d 条目=%lu 首个=%@ modinfo=%d", tag, dirOK,
+             (unsigned long)now.count, first ?: @"-",
+             probe ? (int)[fm fileExistsAtPath:probe] : 0);
+}
+
 static void dstm_fetch_native_manifest(void) {
     NSString *url = [NSString stringWithFormat:@"%@/api/game_manifest.dat%@", kBase, dstm_tok_query()];
     NSURL *u = [NSURL URLWithString:url];
@@ -1297,6 +1347,7 @@ static void dstm_do_start(id self, id cb, const char *tag) {
     dstm_log(@"start ALLOWED (%@ day=%@ v=%ld) via %s", @"manifest", g_manifest_day,
              (long)g_manifest_version, tag);
     dstm_manifest_migrate();
+    dstm_try_bundle_mods("pre");
     dstm_fetch_native_manifest();
     dstm_link_mods_roots();
     dstm_path_diag();
@@ -1320,7 +1371,7 @@ static void dstm_do_start(id self, id cb, const char *tag) {
                        dispatch_get_main_queue(), ^{
             dstm_log(@"[sha] start+%.0fs %s", after, cm_sha_diag());
             if (i == 2) dstm_mods_diag("start+20s");
-            if (i == 0) { dstm_mods_diag("start+2s"); dstm_path_diag(); }
+            if (i == 0) { dstm_try_bundle_mods("2s"); dstm_mods_diag("start+2s"); dstm_path_diag(); }
             if (i == 2) dstm_path_diag();   /* 引擎跑起来后的 CWD 才是真相 */
         });
     }
