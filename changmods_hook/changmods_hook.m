@@ -617,9 +617,12 @@ static void dstm_check_updates(id self, id cb) {
  * libmodmgr 的 JS 命令「start」在原生 handle: 里还有一层本地状态检查（依赖夸克每日
  * 校验流程留下的标志位），云端模式不经过它，直接驱动原生启动管线：
  *   1) 0x93830(32B key)  建好 v5 session sk（写 b5dd58，置 b5e2c0=1）
- *   2) 回复 JS 空包（UI 显示启动中）
- *   3) 0xa4804() 置 b5b958=1 并派发 ktex 预扫 → 0x39024 启动函数（4 条门禁分支已在
- *      IPA 的 libmodmgr.dylib 内磁盘级 NOP 掉）
+ *   2) start 转交给原生 handle:（g_orig_handle），让 libmodmgr 自己跑完整启动管线。
+ *      原版日志 js -> start 之后那条链：mod_adapt/ktex prelaunch scan → p3 opt →
+ *      perf hooks → start game profile=0 → fastfs ready → floating hud，全部在
+ *      handle: 里。只手动调 0xa4804（一个 32B 的派发小函数）会漏掉大半条链，
+ *      引擎起不来，scripts/main.lua 加载不到 → 卡在启动界面/进不去游戏。
+ *      0x39024 的四条门禁分支仍由 IPA 内 libmodmgr.dylib 磁盘级 NOP 掉。
  */
 static uintptr_t dstm_libmodmgr_base(void) {
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
@@ -670,16 +673,23 @@ static void dstm_handle(id self, SEL _cmd, id msg) {
                     dstm_reply(self, cb, @{@"error": reason ?: @"请先同步今日云端清单后再启动游戏", @"need_sync": @YES});
                     return;
                 }
-                dstm_log(@"start ALLOWED (manifest day=%@ v=%ld) -> native pipeline", g_manifest_day, (long)g_manifest_version);
+                dstm_log(@"start ALLOWED (manifest day=%@ v=%ld) -> native handle:", g_manifest_day, (long)g_manifest_version);
                 uintptr_t base = dstm_libmodmgr_base();
                 if (!base) {
                     dstm_log(@"start: libmodmgr base NOT FOUND");
                     dstm_reply(self, cb, @{@"error": @"启动器组件未就绪，请重启后再试"});
                     return;
                 }
+                /* 补齐原生启动管线依赖的 v5 session（原由夸克每日校验流程签发） */
                 dstm_seed_v5_session(base);
-                dstm_reply(self, cb, @{});
-                ((void (*)(void))(base + 0xa4804UL))();
+                /* 像原版一样把 start 交给原生 handle:，完整启动管线由 libmodmgr 自己跑。
+                 * 不要自己 reply，也不要只调 0xa4804 —— cb 的回复在原生实现里。 */
+                if (g_orig_handle) {
+                    ((void (*)(id, SEL, id))g_orig_handle)(self, _cmd, msg);
+                } else {
+                    dstm_log(@"start: orig handle NOT FOUND");
+                    dstm_reply(self, cb, @{@"error": @"启动器组件未就绪，请重启后再试"});
+                }
                 return;
             }
             if ([cmd hasPrefix:@"qk_"]) {
