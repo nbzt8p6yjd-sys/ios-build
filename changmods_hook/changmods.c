@@ -138,114 +138,7 @@ static int list_ok(const char *name)
  * 返回 1 表示 out 写入成功；*pflag(若非空)同步置 1。
  */
 #if defined(CM_MODS_HOOKS) && CM_MODS_HOOKS
-/* ---------- v29：链式转发给 libmodmgr 自己的 hook 实体 ----------
- * libmodmgr 的 __DATA,__interpose 实测有 5 条（镜像偏移）：
- *   open 0xE668C / fopen 0xE6764 / stat 0xE6954 / lstat 0xE6968 / access 0xE697C
- * 虚拟 scripts.zip 就挂在 fopen/stat/open 上。历史上我们直接调 libc 的 open/fopen
- * 透传，会把 libmodmgr 整条跳过去 → “Mounting … scripts.zip skipped.”。
- * 所以未命中 ../mods 时必须交回 libmodmgr，而不是 libc。它内部用
- * dlopen(libSystem)+dlsym 拿真 libc，不会回调我们，不会递归。 */
-#define MM_OPEN 0
-#define MM_FOPEN 1
-#define MM_STAT 2
-#define MM_LSTAT 3
-#define MM_ACCESS 4
-static unsigned long g_mm[5];
-static int g_mm_ready;
 
-static void mm_chain_init(void)
-{
-    uint32_t n, i;
-    if (g_mm_ready) return;
-    n = _dyld_image_count();
-    for (i = 0; i < n; i++) {
-        const char *nm = _dyld_get_image_name(i);
-        unsigned long b;
-        if (!nm || !strstr(nm, "libmodmgr.dylib")) continue;
-        b = (unsigned long)_dyld_get_image_header(i);
-        if (!b) return;
-        g_mm[MM_OPEN]   = b + 0xE668CUL;
-        g_mm[MM_FOPEN]  = b + 0xE6764UL;
-        g_mm[MM_STAT]   = b + 0xE6954UL;
-        g_mm[MM_LSTAT]  = b + 0xE6968UL;
-        g_mm[MM_ACCESS] = b + 0xE697CUL;
-        g_mm_ready = 1;
-        return;
-    }
-}
-
-static int mm_open_c(const char *p, int fl, mode_t md) {
-    mm_chain_init();
-    if (g_mm[MM_OPEN]) return ((int (*)(const char *, int, ...))g_mm[MM_OPEN])(p, fl, md);
-    return open(p, fl, md);
-}
-static FILE *mm_fopen_c(const char *p, const char *m) {
-    mm_chain_init();
-    if (g_mm[MM_FOPEN]) return ((FILE * (*)(const char *, const char *))g_mm[MM_FOPEN])(p, m);
-    return fopen(p, m);
-}
-static int mm_stat_c(const char *p, struct stat *s) {
-    mm_chain_init();
-    if (g_mm[MM_STAT]) return ((int (*)(const char *, struct stat *))g_mm[MM_STAT])(p, s);
-    return stat(p, s);
-}
-static int mm_lstat_c(const char *p, struct stat *s) {
-    mm_chain_init();
-    if (g_mm[MM_LSTAT]) return ((int (*)(const char *, struct stat *))g_mm[MM_LSTAT])(p, s);
-    return lstat(p, s);
-}
-static int mm_access_c(const char *p, int m) {
-    mm_chain_init();
-    if (g_mm[MM_ACCESS]) return ((int (*)(const char *, int))g_mm[MM_ACCESS])(p, m);
-    return -1;   /* 绝不回退到 access()：那会回到我们自己的钩子形成递归 */
-}
-
-#endif
-
-/* ---------- v32：带递归保护的 open 级重定向 ----------
- * v29 闪退根因（已实测定位）：libmodmgr 的 mm_fopen 在未命中时会兼底调
- * fopen()/open()，那个调用经 interpose 又回到我们的 my_fopen → 互调无限递归。
- * 修正：自己的钩子里加线程局部进入标志；已进入时直通真 libc（dlopen/dlsym，
- * 与 libmodmgr 同一手法）；未命中时转给 libmodmgr 实体，虚拟 scripts.zip 不受影响。 */
-static __thread int g_in = 0;
-static int g_real_ok = 0;
-
-typedef int (*fn_open)(const char *, int, ...);
-typedef FILE *(*fn_fopen)(const char *, const char *);
-typedef int (*fn_stat)(const char *, struct stat *);
-typedef int (*fn_access)(const char *, int);
-static fn_open   p_real_open;
-static fn_fopen  p_real_fopen;
-static fn_stat   p_real_stat, p_real_lstat;
-static fn_access p_real_access;
-static void (*p_real_close)(int);
-
-static void cm_resolve_real(void)
-{
-    void *h = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY);
-    if (!h) h = dlopen(NULL, RTLD_LAZY);
-    if (!h) return;
-    p_real_open = (fn_open)dlsym(h, "open");
-    p_real_fopen = (fn_fopen)dlsym(h, "fopen");
-    p_real_stat = (fn_stat)dlsym(h, "stat");
-    p_real_lstat = (fn_stat)dlsym(h, "lstat");
-    p_real_access = (fn_access)dlsym(h, "access");
-    p_real_close = (void (*)(int))dlsym(h, "close");
-    /* 任何一个拿不到就关掉 open 级重定向，只留目录 4 条，绝不留下递归可能 */
-    if (p_real_open && p_real_fopen && p_real_stat && p_real_lstat && p_real_access && p_real_close)
-        g_real_ok = 1;
-}
-
-static int r_open(const char *p, int f, mode_t m)
-{ return p_real_open ? p_real_open(p, f, m) : mm_open_c(p, f, m); }
-static FILE *r_fopen(const char *p, const char *m)
-{ return p_real_fopen ? p_real_fopen(p, m) : mm_fopen_c(p, m); }
-static int r_stat(const char *p, struct stat *s)
-{ return p_real_stat ? p_real_stat(p, s) : mm_stat_c(p, s); }
-static int r_lstat(const char *p, struct stat *s)
-{ return p_real_lstat ? p_real_lstat(p, s) : mm_lstat_c(p, s); }
-static int r_access(const char *p, int m)
-{ return p_real_access ? p_real_access(p, m) : mm_access_c(p, m); }
 
 static char g_note[512];
 static int g_notes = 0;
@@ -256,11 +149,11 @@ static void cm_log_write(const char *msg, size_t len)
     int fd;
     if (!g_logpath[0] || len == 0) return;
     /* 用真 libc open，不走我们自己的钩子（v32 起 open 也被接管了） */
-    fd = p_real_open ? p_real_open(g_logpath, O_WRONLY | O_APPEND | O_CREAT, 0644)
+    fd = open(g_logpath, O_WRONLY | O_APPEND | O_CREAT, 0644)
                      : open(g_logpath, O_WRONLY | O_APPEND | O_CREAT, 0644);
     if (fd < 0) return;
     if (write(fd, msg, len) < 0) { /* 忽略 */ }
-    if (p_real_close) p_real_close(fd); else close(fd);
+    close(fd);
 }
 
 static int redirect2(const char *path, char *out, int *pflag)
@@ -359,22 +252,15 @@ int my_open(const char *path, int flags, ...)
         va_end(ap);
     }
 
-    if (g_in)                       /* 递归保护：已在钩子里，直通真 libc */
-        return r_open(path, flags, mode);
-
     if ((flags & (O_CREAT | O_WRONLY | O_RDWR)) == 0) {
         if (cm_blocked(path, &err)) {
             errno = err;
             return -1;
         }
-        if (redirect2(path, buf, NULL)) {
-            g_in = 1; rc = r_open(buf, flags, mode); g_in = 0;
-            return rc;
-        }
+        if (redirect2(path, buf, NULL))
+            return open(buf, flags, mode);
     }
-    /* 未命中 ../mods：交回 libmodmgr 自己的 open 钩子（虚拟 zip 照旧） */
-    g_in = 1; rc = mm_open_c(path, flags, mode); g_in = 0;
-    return rc;
+    return open(path, flags, mode);
 }
 
 /* 0x4130 - 仅对只读模式(首字符 'r' 且不含 '+')生效 */
@@ -384,21 +270,17 @@ FILE *my_fopen(const char *path, const char *mode)
     FILE *fp;
     int err;
 
-    if (g_in)
-        return r_fopen(path, mode);
-
     if (mode && mode[0] == 'r' && !strchr(mode, '+')) {
         if (cm_blocked(path, &err)) {
             errno = err;
             return NULL;
         }
         if (redirect2(path, buf, NULL)) {
-            g_in = 1; fp = r_fopen(buf, mode); g_in = 0;
+            fp = fopen(buf, mode);
             if (fp) return fp;
         }
     }
-    g_in = 1; fp = mm_fopen_c(path, mode); g_in = 0;
-    return fp;
+    return fopen(path, mode);
 }
 
 /* 0x4290 */
@@ -408,19 +290,13 @@ int my_stat(const char *path, struct stat *sb)
     struct stat tmp;
     int err, rc;
 
-    if (g_in)
-        return r_stat(path, sb);
-
     if (cm_blocked(path, &err)) {
         errno = err;
         return -1;
     }
-    if (redirect2(path, buf, NULL) && r_stat(buf, &tmp) == 0) {
-        g_in = 1; rc = r_stat(buf, sb); g_in = 0;
-        return rc;
-    }
-    g_in = 1; rc = mm_stat_c(path, sb); g_in = 0;
-    return rc;
+    if (redirect2(path, buf, NULL) && stat(buf, &tmp) == 0)
+        return stat(buf, sb);
+    return stat(path, sb);
 }
 
 /* 0x4398 - 与 my_stat 同构，最后走 lstat */
@@ -430,19 +306,13 @@ int my_lstat(const char *path, struct stat *sb)
     struct stat tmp;
     int err, rc;
 
-    if (g_in)
-        return r_lstat(path, sb);
-
     if (cm_blocked(path, &err)) {
         errno = err;
         return -1;
     }
-    if (redirect2(path, buf, NULL) && r_stat(buf, &tmp) == 0) {
-        g_in = 1; rc = r_lstat(buf, sb); g_in = 0;
-        return rc;
-    }
-    g_in = 1; rc = mm_lstat_c(path, sb); g_in = 0;
-    return rc;
+    if (redirect2(path, buf, NULL) && stat(buf, &tmp) == 0)
+        return lstat(buf, sb);
+    return lstat(path, sb);
 }
 
 /* 0x44a0 - 要求写权限(W_OK)时不重定向 */
@@ -452,21 +322,15 @@ int my_access(const char *path, int mode)
     struct stat tmp;
     int err, rc;
 
-    if (g_in)
-        return r_access(path, mode);
-
     if ((mode & W_OK) == 0) {
         if (cm_blocked(path, &err)) {
             errno = err;
             return -1;
         }
-        if (redirect2(path, buf, NULL) && r_stat(buf, &tmp) == 0) {
-            g_in = 1; rc = r_access(buf, mode); g_in = 0;
-            return rc;
-        }
+        if (redirect2(path, buf, NULL) && stat(buf, &tmp) == 0)
+            return access(buf, mode);
     }
-    g_in = 1; rc = mm_access_c(path, mode); g_in = 0;
-    return rc;
+    return access(path, mode);
 }
 
 /* ---- 2) 目录三件套：成对打开 + 合并列举 */
@@ -625,7 +489,6 @@ static void changmods_init(void)
     if (!home)
         return;
 
-    cm_resolve_real();
     snprintf(g_root, sizeof(g_root), CM_ROOT_FMT, home);
     snprintf(g_logpath, sizeof(g_logpath), "%s/Documents/DoNotStarveTogether/logs/modmgr.log", home);
 
@@ -684,19 +547,7 @@ struct cm_interpose { const void *repl; const void *orig; };
  * 的 mkdir -p ~/Documents/DoNotStarveTogether/mods。去掉 interpose 表、保留
  * constructor，既消除冲突又保留目录，且对 dyld 两种 interpose 语义都成立。
  */
-#if defined(CM_MODS_HOOKS) && CM_MODS_HOOKS
-/* v29：9 条全注册，但未命中 ../mods 的调用一律转给 libmodmgr 实体（见上），
- * 因此不会像早期那样把它的虚拟 scripts.zip 钩子跳过去。 */
-CM_INTERPOSE(my_open,      open);
-CM_INTERPOSE(my_fopen,     fopen);
-CM_INTERPOSE(my_stat,      stat);
-CM_INTERPOSE(my_lstat,     lstat);
-CM_INTERPOSE(my_access,    access);
-CM_INTERPOSE(my_opendir,   opendir);
-CM_INTERPOSE(my_readdir,   readdir);
-CM_INTERPOSE(my_closedir,  closedir);
-CM_INTERPOSE(my_rewinddir, rewinddir);
-#elif defined(CM_DIR_HOOKS) && CM_DIR_HOOKS
+#if defined(CM_DIR_HOOKS) && CM_DIR_HOOKS
 /* v28：只注册目录相关 4 条。
  * 从 libmodmgr 镜像的 __DATA,__interpose 段实测出它只占 5 条
  * （0xE668C open / 0xE6764 fopen / 0xE6954 stat / 0xE6968 lstat / 0xE697C access），
