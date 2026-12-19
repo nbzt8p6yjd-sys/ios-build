@@ -477,7 +477,7 @@ static void dstm_lib_list(id self, id cb) {
             BOOL inst = [localDirs containsObject:dn];
             BOOL onDisk = inst && !dstm_is_disabled_dir(dn);
             [items addObject:@{
-                @"n": nm, @"u": mid, @"mid": mid, @"p": @"", @"zp": @"", @"src": @"cloud",
+                @"n": nm, @"u": mid, @"mid": mid, @"p": @"", @"src": @"cloud",
                 @"cat": [m[@"cat"] isKindOfClass:[NSString class]] ? m[@"cat"] : @"云端",
                 @"ver": [m[@"ver"] isKindOfClass:[NSString class]] ? m[@"ver"] : @"",
                 @"dver": [m[@"dver"] isKindOfClass:[NSString class]] ? m[@"dver"] : @"",
@@ -703,7 +703,7 @@ static int dstm_is_disabled_dir(NSString *dir) {
  * 证据：20:23:54 那次启动（3 个模组已装好、libmodmgr 侧 mod_adapt mods=3 / fastfs 93 entries）
  * 引擎仍报 [CHANG:source] 模组目录 ../mods/（外置）：0 个，
  * 而原版设备里同一个目录是 "workshop-3710782781" 且报 1 个。 */
-static NSInteger dstm_migrate_mod_dirs(void) {
+static NSInteger dstm_migrate_mod_dirs(void) {   /* v23b-marker */
     NSArray *cat = g_catalog_cache;
     NSString *root = dstm_mods_root();
     NSFileManager *fm = [NSFileManager defaultManager];
