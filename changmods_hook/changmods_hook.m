@@ -803,6 +803,9 @@ static void dstm_install(void) {
     if (!m) dstm_log(@"handle: NOT FOUND");
     if (!s) dstm_log(@"webView:startURLSchemeTask: NOT FOUND");
     dstm_patch_start_gate();
+    /* 只 patch libmodmgr 内 _CC_SHA256 的 __la_symbol_ptr 槽，纠正 __text 自检哈希 */
+    extern void cm_install_sha_hook(void);
+    cm_install_sha_hook();
 }
 
 static void dstm_try_install(void) {
