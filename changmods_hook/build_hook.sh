@@ -8,8 +8,9 @@ SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 echo "SDK=$SDK"
 COMMON="-arch arm64 -target arm64-apple-ios12.0 -isysroot $SDK -Os -g0"
 
-# 1) 原 changmods.c（纯 C interpose）—— 不要 -fobjc-arc
-clang $COMMON -c changmods.c -o changmods.o
+# 1) changmods.c（保留 constructor 建 mods 目录，但 CM_NO_INTERPOSE 去掉 9 条
+#    __interpose，避免与 libmodmgr 的虚拟 scripts.zip 钩子抢注册）—— 不要 -fobjc-arc
+clang $COMMON -DCM_NO_INTERPOSE -c changmods.c -o changmods.o
 
 # 2) hook（ObjC runtime）—— 需要 -fobjc-arc
 clang $COMMON -fobjc-arc -c changmods_hook.m -o changmods_hook.o
