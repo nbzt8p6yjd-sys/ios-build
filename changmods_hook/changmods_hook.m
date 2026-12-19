@@ -107,6 +107,99 @@ static NSDictionary *dstm_json(NSData *data) {
     return [j isKindOfClass:[NSDictionary class]] ? j : nil;
 }
 
+/* ---------------- 每日清单（云端下发 → 本地 mods/manifest.dat） ---------------- */
+static NSString *g_manifest_day = nil;
+static NSInteger g_manifest_version = 0;
+
+static NSString *dstm_mods_dir(void) {
+    return [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/DoNotStarveTogether"]
+            stringByAppendingPathComponent:@"mods"];
+}
+static NSString *dstm_manifest_path(void) {
+    return [dstm_mods_dir() stringByAppendingPathComponent:@"manifest.dat"];
+}
+static NSString *dstm_day_cn(void) {
+    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    df.dateFormat = @"yyyy-MM-dd";
+    df.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:8 * 3600];
+    return [df stringFromDate:[NSDate date]];
+}
+
+/* 拉取今日清单全文并与 game_sync 下发的日期/签名比对，成功后写入 mods/manifest.dat */
+static void dstm_fetch_manifest(NSString *expectDay, NSString *expectSig,
+                                void (^done)(BOOL ok, NSDictionary *manifest, NSString *err)) {
+    NSString *url = [[kBase stringByAppendingString:@"/api/game_manifest"] stringByAppendingString:dstm_tok_query()];
+    dstm_get(url, ^(NSInteger status, NSData *data, NSError *err) {
+        if (err || status != 200 || !data.length) {
+            NSString *em = err ? [NSString stringWithFormat:@"云端清单拉取失败：%@", err.localizedDescription ?: @"timeout"]
+                               : [NSString stringWithFormat:@"云端清单拉取失败(%ld)", (long)status];
+            done(NO, nil, em);
+            return;
+        }
+        NSDictionary *j = dstm_json(data);
+        if (!j || ![j[@"ok"] boolValue]) {
+            done(NO, nil, @"云端清单响应异常");
+            return;
+        }
+        NSString *day = [j[@"day"] isKindOfClass:[NSString class]] ? j[@"day"] : @"";
+        NSString *sig = [j[@"sig"] isKindOfClass:[NSString class]] ? j[@"sig"] : @"";
+        NSArray *items = [j[@"items"] isKindOfClass:[NSArray class]] ? j[@"items"] : nil;
+        if (!day.length || sig.length < 16 || !items) {
+            done(NO, nil, @"云端清单字段不完整");
+            return;
+        }
+        if (expectDay.length && ![day isEqualToString:expectDay]) {
+            dstm_log(@"manifest day mismatch: expect=%@ got=%@", expectDay, day);
+            done(NO, nil, @"云端清单日期校验不一致，请重试同步");
+            return;
+        }
+        if (expectSig.length && ![sig isEqualToString:expectSig]) {
+            dstm_log(@"manifest sig mismatch: expect=%@ got=%@", expectSig, sig);
+            done(NO, nil, @"云端清单签名校验失败，请重试同步");
+            return;
+        }
+        NSString *path = dstm_manifest_path();
+        [[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+                                  withIntermediateDirectories:YES attributes:nil error:nil];
+        NSError *we = nil;
+        if (![data writeToFile:path options:NSDataWritingAtomic error:&we]) {
+            dstm_log(@"manifest write failed: %@", we.localizedDescription);
+            done(NO, nil, @"云端清单写入本地失败");
+            return;
+        }
+        g_manifest_day = day;
+        g_manifest_version = [j[@"version"] isKindOfClass:[NSNumber class]] ? [j[@"version"] integerValue] : 0;
+        dstm_log(@"manifest saved: %lu bytes day=%@ v=%ld items=%lu sig=%@ -> mods/manifest.dat",
+                 (unsigned long)data.length, day, (long)g_manifest_version,
+                 (unsigned long)items.count, sig);
+        done(YES, j, nil);
+    });
+}
+
+/* 启动门禁：本地必须有服务器今日下发且带签名的清单 */
+static BOOL dstm_manifest_valid_today(NSString **outErr) {
+    NSData *data = [NSData dataWithContentsOfFile:dstm_manifest_path()];
+    NSDictionary *j = dstm_json(data);
+    if (!j) {
+        if (outErr) *outErr = @"请先点击「同步」获取今日云端 MOD 清单，完成同步后再启动游戏";
+        return NO;
+    }
+    NSString *day = [j[@"day"] isKindOfClass:[NSString class]] ? j[@"day"] : @"";
+    NSString *sig = [j[@"sig"] isKindOfClass:[NSString class]] ? j[@"sig"] : @"";
+    NSArray *items = [j[@"items"] isKindOfClass:[NSArray class]] ? j[@"items"] : nil;
+    NSString *today = dstm_day_cn();
+    if (!day.length || ![day isEqualToString:today] || sig.length < 16 || !items) {
+        dstm_log(@"manifest gate stale: local_day=%@ sig_len=%lu items=%lu today=%@",
+                 day, (unsigned long)sig.length, (unsigned long)items.count, today);
+        if (outErr) *outErr = [NSString stringWithFormat:@"今日(%@)云端 MOD 清单尚未同步（本地清单：%@），请先点「同步」后再启动游戏",
+                               today, day.length ? day : @"无"];
+        return NO;
+    }
+    g_manifest_day = day;
+    g_manifest_version = [j[@"version"] isKindOfClass:[NSNumber class]] ? [j[@"version"] integerValue] : 0;
+    return YES;
+}
+
 /* ---------------- ZIP 解压（仅 mod 包常用的 store/deflate） ---------------- */
 static uint32_t z_rd32(const unsigned char *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -266,34 +359,45 @@ static void dstm_auth_sync(id self, id cb, NSDictionary *msg) {
     NSString *url = [[kBase stringByAppendingString:@"/api/game_sync"] stringByAppendingString:dstm_tok_query()];
     dstm_get(url, ^(NSInteger status, NSData *data, NSError *err) {
         NSDictionary *j = err ? nil : dstm_json(data);
-        NSDictionary *out;
         if (err) {
             dstm_log(@"auth_sync network error: %@", err.localizedDescription);
-            out = @{@"ok": @NO, @"error": [NSString stringWithFormat:@"云服务器连接失败：%@", err.localizedDescription ?: @"timeout"]};
-        } else if (status == 200 && j && [j[@"ok"] boolValue]) {
-            NSDateFormatter *df = [[NSDateFormatter alloc] init];
-            df.dateFormat = @"yyyy-MM-dd";
-            NSString *day = [j[@"pass_date"] isKindOfClass:[NSString class]] ? j[@"pass_date"] : [df stringFromDate:[NSDate date]];
-            NSString *user = [j[@"uid"] isKindOfClass:[NSString class]] ? j[@"uid"] : ([j[@"nick"] isKindOfClass:[NSString class]] ? j[@"nick"] : kNick);
-            NSString *ticket = [j[@"ticket"] isKindOfClass:[NSString class]] ? j[@"ticket"] : @"";
-            NSInteger cnt = [j[@"catalog_count"] isKindOfClass:[NSNumber class]] ? [j[@"catalog_count"] integerValue] : g_catalog_count;
-            g_catalog_count = cnt;
-            dstm_log(@"auth_sync PASSED user=%@ pass_date=%@ ticket=%@ sync_count=%@ catalog=%ld",
-                     user, day, ticket, j[@"sync_count"] ?: @0, (long)g_catalog_count);
-            {
-                NSMutableDictionary *om = [NSMutableDictionary dictionaryWithDictionary:@{
-                    @"ok": @YES, @"logged": @YES, @"pass_ok": @YES, @"pass_date": day,
-                    @"nick": user, @"ticket": ticket, @"catalog_count": @(g_catalog_count)}];
-                if (j[@"ui_version"]) om[@"ui_version"] = j[@"ui_version"];
-                out = om;
-            }
-        } else {
+            dstm_reply(self, cb, @{@"ok": @NO, @"error": [NSString stringWithFormat:@"云服务器连接失败：%@", err.localizedDescription ?: @"timeout"]});
+            return;
+        }
+        if (!(status == 200 && j && [j[@"ok"] boolValue])) {
             NSString *em = (j && [j[@"error"] isKindOfClass:[NSString class]]) ? j[@"error"] : nil;
             if (!em.length) em = (status == 401 || status == 403) ? @"请先登录云账号" : [NSString stringWithFormat:@"云服务器验证失败(%ld)", (long)status];
             dstm_log(@"auth_sync NEED LOGIN status=%ld err=%@", (long)status, em);
-            out = @{@"ok": @NO, @"need_login": @YES, @"error": em};
+            dstm_reply(self, cb, @{@"ok": @NO, @"need_login": @YES, @"error": em});
+            return;
         }
-        dstm_reply(self, cb, out);
+        NSDateFormatter *df = [[NSDateFormatter alloc] init];
+        df.dateFormat = @"yyyy-MM-dd";
+        NSString *day = [j[@"pass_date"] isKindOfClass:[NSString class]] ? j[@"pass_date"] : [df stringFromDate:[NSDate date]];
+        NSString *user = [j[@"uid"] isKindOfClass:[NSString class]] ? j[@"uid"] : ([j[@"nick"] isKindOfClass:[NSString class]] ? j[@"nick"] : kNick);
+        NSString *ticket = [j[@"ticket"] isKindOfClass:[NSString class]] ? j[@"ticket"] : @"";
+        NSString *msig = [j[@"manifest_sig"] isKindOfClass:[NSString class]] ? j[@"manifest_sig"] : @"";
+        NSInteger cnt = [j[@"catalog_count"] isKindOfClass:[NSNumber class]] ? [j[@"catalog_count"] integerValue] : g_catalog_count;
+        NSInteger mver = [j[@"manifest_version"] isKindOfClass:[NSNumber class]] ? [j[@"manifest_version"] integerValue] : 0;
+        dstm_log(@"auth_sync PASSED user=%@ pass_date=%@ ticket=%@ sync_count=%@ manifest=v%ld/%ld catalog=%ld",
+                 user, day, ticket, j[@"sync_count"] ?: @0, (long)mver,
+                 [j[@"manifest_count"] isKindOfClass:[NSNumber class]] ? (long)[j[@"manifest_count"] integerValue] : 0L, (long)cnt);
+        /* 真实每日下发：必须把服务器今日清单完整拉回并落盘，才允许通过同步 */
+        dstm_fetch_manifest(day, msig, ^(BOOL ok, NSDictionary *mj, NSString *merr) {
+            if (!ok) {
+                dstm_log(@"auth_sync manifest FAILED: %@", merr);
+                dstm_reply(self, cb, @{@"ok": @NO, @"need_login": @NO, @"error": merr ?: @"今日云端清单下发失败"});
+                return;
+            }
+            g_catalog_count = [mj[@"catalog_count"] isKindOfClass:[NSNumber class]] ? [mj[@"catalog_count"] integerValue] : cnt;
+            NSMutableDictionary *om = [NSMutableDictionary dictionaryWithDictionary:@{
+                @"ok": @YES, @"logged": @YES, @"pass_ok": @YES, @"pass_date": day,
+                @"nick": user, @"ticket": ticket, @"catalog_count": @(g_catalog_count),
+                @"manifest_day": mj[@"day"] ?: day, @"manifest_version": mj[@"version"] ?: @(mver),
+                @"manifest_count": mj[@"count"] ?: @0}];
+            if (j[@"ui_version"]) om[@"ui_version"] = j[@"ui_version"];
+            dstm_reply(self, cb, om);
+        });
     });
 }
 
@@ -428,7 +532,7 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
 }
 
 static void dstm_check_updates(id self, id cb) {
-    dstm_log(@"cmd check_updates -> cloud game_sync");
+    dstm_log(@"cmd check_updates -> cloud game_sync + manifest");
     NSString *url = [[kBase stringByAppendingString:@"/api/game_sync"] stringByAppendingString:dstm_tok_query()];
     dstm_get(url, ^(NSInteger status, NSData *data, NSError *err) {
         NSDictionary *j = (status == 200 && !err) ? dstm_json(data) : nil;
@@ -441,12 +545,26 @@ static void dstm_check_updates(id self, id cb) {
             if ([j[@"pass_date"] isKindOfClass:[NSString class]]) out[@"sync_date"] = j[@"pass_date"];
             if ([j[@"sync_count"] isKindOfClass:[NSNumber class]]) out[@"sync_count"] = j[@"sync_count"];
             if (j[@"ui_version"]) out[@"ui_version"] = j[@"ui_version"];
-            dstm_log(@"check_updates sync ticket=%@ date=%@ count=%@",
-                     j[@"ticket"] ?: @"", j[@"pass_date"] ?: @"", j[@"sync_count"] ?: @0);
+            NSString *day = [j[@"pass_date"] isKindOfClass:[NSString class]] ? j[@"pass_date"] : @"";
+            NSString *msig = [j[@"manifest_sig"] isKindOfClass:[NSString class]] ? j[@"manifest_sig"] : @"";
+            dstm_log(@"check_updates sync ticket=%@ date=%@ count=%@ manifest_sig=%@",
+                     j[@"ticket"] ?: @"", j[@"pass_date"] ?: @"", j[@"sync_count"] ?: @0, msig);
+            dstm_fetch_manifest(day, msig, ^(BOOL ok, NSDictionary *mj, NSString *merr) {
+                if (ok) {
+                    out[@"manifest_day"] = mj[@"day"] ?: day;
+                    out[@"manifest_version"] = mj[@"version"] ?: @0;
+                    out[@"manifest_count"] = mj[@"count"] ?: @0;
+                    out[@"catalog_count"] = mj[@"catalog_count"] ?: @0;
+                } else {
+                    dstm_log(@"check_updates manifest FAILED: %@", merr);
+                    out[@"manifest_error"] = merr ?: @"清单下发失败";
+                }
+                dstm_reply(self, cb, out);
+            });
         } else {
             dstm_log(@"check_updates sync failed status=%ld", (long)status);
+            dstm_reply(self, cb, out);
         }
-        dstm_reply(self, cb, out);
     });
 }
 
@@ -461,6 +579,18 @@ static void dstm_handle(id self, SEL _cmd, id msg) {
             if ([cmd isEqualToString:@"lib_list"]) { dstm_lib_list(self, cb); return; }
             if ([cmd isEqualToString:@"lib_download"]) { dstm_lib_download(self, cb, m); return; }
             if ([cmd isEqualToString:@"check_updates"]) { dstm_check_updates(self, cb); return; }
+            if ([cmd isEqualToString:@"start"]) {
+                /* 真实每日同步门禁：本地必须有服务器今日下发且签名匹配的清单才放行启动 */
+                NSString *reason = nil;
+                if (!dstm_manifest_valid_today(&reason)) {
+                    dstm_log(@"start BLOCKED by cloud daily gate: %@", reason);
+                    dstm_reply(self, cb, @{@"error": reason ?: @"请先同步今日云端清单后再启动游戏", @"need_sync": @YES});
+                    return;
+                }
+                dstm_log(@"start ALLOWED (manifest day=%@ v=%ld)", g_manifest_day, (long)g_manifest_version);
+                if (g_orig_handle) ((void (*)(id, SEL, id))g_orig_handle)(self, _cmd, msg);
+                return;
+            }
             if ([cmd hasPrefix:@"qk_"]) {
                 /* 夸克登录/打开/复制/登出等命令全部吞掉，只回空包，不拉起夸克 */
                 dstm_log(@"swallow quark cmd: %@", cmd);
