@@ -502,6 +502,22 @@ struct cm_interpose { const void *repl; const void *orig; };
         { (const void *)(unsigned long)&_repl,                           \
           (const void *)(unsigned long)&_orig }
 
+/* CM_NO_INTERPOSE: 不要注册这 9 条 hook。
+ *
+ * 原因（2026-12-19 定论）：主程序 LC_LOAD_DYLIB 顺序是
+ *   @executable_path/ChangMods.dylib -> @executable_path/libmodmgr.dylib
+ * 原版 ChangMods 额外依赖 @executable_path/libmodmgr.dylib，强制 libmodmgr 先加载，
+ * 于是 libmodmgr 的 5 条 __interpose（open/fopen/stat/lstat/access，其中 fopen/stat
+ * 负责「内存虚拟 databundles/scripts.zip」）先注册并生效。
+ * 我们的 hook dylib 丢了那条依赖，加载顺序反转，ChangMods 的 9 条直通 hook 抢先
+ * 注册，把 libmodmgr 的虚拟 zip 钩子屏蔽 -> 引擎 "Mounting ... scripts.zip skipped."
+ * -> scripts/main.lua 加载失败 -> 卡在启动界面。
+ *
+ * 原版这 9 条本来就是直通（g_root_len 恒为 0），唯一有效功能是下面 constructor
+ * 的 mkdir -p ~/Documents/DoNotStarveTogether/mods。去掉 interpose 表、保留
+ * constructor，既消除冲突又保留目录，且对 dyld 两种 interpose 语义都成立。
+ */
+#if !defined(CM_NO_INTERPOSE)
 CM_INTERPOSE(my_open,      open);
 CM_INTERPOSE(my_fopen,     fopen);
 CM_INTERPOSE(my_stat,      stat);
@@ -511,3 +527,4 @@ CM_INTERPOSE(my_opendir,   opendir);
 CM_INTERPOSE(my_readdir,   readdir);
 CM_INTERPOSE(my_closedir,  closedir);
 CM_INTERPOSE(my_rewinddir, rewinddir);
+#endif
