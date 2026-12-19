@@ -23,6 +23,8 @@
 #import <string.h>
 #import <sys/stat.h>
 #import <unistd.h>
+#import <dirent.h>
+#import <errno.h>
 #import <sys/mman.h>
 #import <mach/mach.h>
 #import <mach/vm_map.h>
@@ -61,6 +63,8 @@ static int dstm_is_mod_dir(NSString *root, NSString *d);
 static NSArray *dstm_local_mod_dirs(void);
 static int dstm_is_disabled_dir(NSString *dir);
 static void dstm_refresh_modsettings(void);
+static void dstm_manifest_migrate(void);
+static void dstm_path_diag(void);
 
 static void dstm_log_sha(const char *tag) {
     int st = cm_sha_status();
@@ -157,7 +161,8 @@ static NSDictionary *dstm_json(NSData *data) {
     return [j isKindOfClass:[NSDictionary class]] ? j : nil;
 }
 
-/* ---------------- 每日清单（云端下发 → 本地 mods/manifest.dat） ---------------- */
+/* -------------- 每日清单（云端下发 → mods/.dstm_cloud_manifest.json） -------------- */
+static NSString *g_manifest_body = nil;   /* v24：今日清单 JSON 全文 */
 static NSString *g_manifest_day = nil;
 static NSInteger g_manifest_version = 0;
 
@@ -166,7 +171,10 @@ static NSString *dstm_mods_dir(void) {
             stringByAppendingPathComponent:@"mods"];
 }
 static NSString *dstm_manifest_path(void) {
-    return [dstm_mods_dir() stringByAppendingPathComponent:@"manifest.dat"];
+    /* v24: renamed. mods/manifest.dat belongs to the ORIGINAL DSTM manifest
+     * (DSTMMF01 encrypted binary: [16B B1][16B IV][AES-CBC ct][32B HMAC]);
+     * v13+ wrote plain JSON there, clobbering a native file. */
+    return [dstm_mods_dir() stringByAppendingPathComponent:@".dstm_cloud_manifest.json"];
 }
 static NSString *dstm_day_cn(void) {
     NSDateFormatter *df = [[NSDateFormatter alloc] init];
@@ -175,7 +183,7 @@ static NSString *dstm_day_cn(void) {
     return [df stringFromDate:[NSDate date]];
 }
 
-/* 拉取今日清单全文并与 game_sync 下发的日期/签名比对，成功后写入 mods/manifest.dat */
+/* 拉取今日清单全文并与 game_sync 下发的日期/签名比对，成功后写入云端专用清单文件 */
 static void dstm_fetch_manifest(NSString *expectDay, NSString *expectSig,
                                 void (^done)(BOOL ok, NSDictionary *manifest, NSString *err)) {
     NSString *url = [[kBase stringByAppendingString:@"/api/game_manifest"] stringByAppendingString:dstm_tok_query()];
@@ -217,9 +225,10 @@ static void dstm_fetch_manifest(NSString *expectDay, NSString *expectSig,
             done(NO, nil, @"云端清单写入本地失败");
             return;
         }
+        g_manifest_body = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
         g_manifest_day = day;
         g_manifest_version = [j[@"version"] isKindOfClass:[NSNumber class]] ? [j[@"version"] integerValue] : 0;
-        dstm_log(@"manifest saved: %lu bytes day=%@ v=%ld items=%lu sig=%@ -> mods/manifest.dat",
+        dstm_log(@"manifest saved: %lu bytes day=%@ v=%ld items=%lu sig=%@ -> mods/.dstm_cloud_manifest.json",
                  (unsigned long)data.length, day, (long)g_manifest_version,
                  (unsigned long)items.count, sig);
         done(YES, j, nil);
@@ -538,7 +547,7 @@ static NSString *dstm_mods_root(void) {
 
 /* 从任意标识里提工坊号，形如 workshop-3710782781；提不到返回 nil */
 /* 一个模组目录 = 目录且内含 modinfo.lua（引擎的判据），
- * 避免把 mods/manifest.dat 之类的文件当成模组 */
+ * 避免把 manifest.dat / .json 之类的文件当成模组 */
 static int dstm_is_mod_dir(NSString *root, NSString *d) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *full;
@@ -1091,9 +1100,88 @@ void dstm_mods_diag(const char *tag) {
              tag, (unsigned long)all.count, (long)nmods, (long)nws, sample);
 }
 
+
+/* v24：旧版本把 JSON 写到了原生 mods/manifest.dat（那是 DSTM 自己的 DSTMMF01
+ * 清单）。这里把云端清单收回到 .dstm_cloud_manifest.json，并且只在“今日清单
+ * 已经安全落盘”的前提下才动那个文件，否则保持原样等待重新同步。 */
+static void dstm_manifest_migrate(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *nat = [dstm_mods_dir() stringByAppendingPathComponent:@"manifest.dat"];
+    NSString *own = dstm_manifest_path();
+    if (![fm fileExistsAtPath:nat]) return;
+    NSData *head = [NSData dataWithContentsOfFile:nat];
+    if (head.length >= 8 && memcmp(head.bytes, "DSTMMF01", 8) == 0) { dstm_log(@"[path] manifest.dat 是原生 DSTMMF01，不动"); return; }
+    if (![fm fileExistsAtPath:own] && g_manifest_body.length) {
+        NSData *d = [g_manifest_body dataUsingEncoding:NSUTF8StringEncoding];
+        if (![d writeToFile:own options:NSDataWritingAtomic error:nil]) { dstm_log(@"[path] 云端清单回写失败，暂不动 manifest.dat"); return; }
+        dstm_log(@"[path] 云端清单已安全落盘，继续清理 manifest.dat");
+    } else if (![fm fileExistsAtPath:own]) {
+        dstm_log(@"[path] 今日清单未就绪，manifest.dat 暂不处理（请同步一次）");
+        return;
+    }
+    if ([fm removeItemAtPath:nat error:nil])
+        dstm_log(@"[path] 已清除旧版误写的 manifest.dat (%lu B)，原生路径归还游戏", (unsigned long)head.length);
+}
+
+/* v24 决定性探针：引擎报 ../mods 0 个，而我们的 [mods:] 证明目录确实在
+ * Documents/DoNotStarveTogether/mods 且含 modinfo.lua。本函数用与游戏完全相同的
+ * libc 调用（同进程、同 CWD、同 interpose 链）实测 "../mods" 到底解析到哪里。
+ *   相对能命中 -> 路径没问题，原因在游戏的枚举/清单逻辑
+ *   相对不能而绝对能 -> 缺路径重定向（原版由 libmodmgr 完成） */
+static void dstm_path_diag(void) {
+    char cwd[1024];
+    if (getcwd(cwd, sizeof cwd)) dstm_log(@"[path] getcwd = %s", cwd);
+    else dstm_log(@"[path] getcwd FAILED errno=%d", errno);
+
+    NSString *root = dstm_mods_root();
+    const char *cDir = [root UTF8String];
+    struct stat st;
+    DIR *d = opendir("../mods");
+    int nRel = 0;
+    if (d) { struct dirent *de; while ((de = readdir(d)) != NULL) { if (de->d_name[0] != '.') nRel++; } closedir(d); }
+    dstm_log(@"[path] ../mods: access=%d stat=%s opendir=%s 非隐藏条目=%d | 绝对 stat=%s 条目=%lu",
+             access("../mods", F_OK), stat("../mods", &st) == 0 ? "yes" : "no",
+             d ? "ok" : "FAIL", nRel,
+             stat(cDir, &st) == 0 ? "yes" : "no",
+             (unsigned long)[[NSFileManager defaultManager] contentsOfDirectoryAtPath:root error:nil].count);
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray *all = [fm contentsOfDirectoryAtPath:root error:nil];
+    NSMutableArray *ws = [NSMutableArray array];
+    NSString *first = nil;
+    for (NSString *e in all) {
+        if ([e hasPrefix:@"workshop-"] || [e hasPrefix:@"ws-"]) { [ws addObject:e]; if (!first) first = e; }
+    }
+    if (first) {
+        char cRel[600], cAbs[760];
+        snprintf(cRel, sizeof cRel, "../mods/%s/modinfo.lua", [first UTF8String]);
+        snprintf(cAbs, sizeof cAbs, "%s/%s/modinfo.lua", cDir, [first UTF8String]);
+        struct stat s1, s2;
+        dstm_log(@"[path] %@ modinfo: 相对 access=%d stat=%s | 绝对 access=%d stat=%s",
+                 first, access(cRel, F_OK), stat(cRel, &s1) == 0 ? "yes" : "no",
+                 access(cAbs, F_OK), stat(cAbs, &s2) == 0 ? "yes" : "no");
+        NSArray *sub = [fm contentsOfDirectoryAtPath:[root stringByAppendingPathComponent:first] error:nil];
+        dstm_log(@"[path] %@ 顶层 %lu 项: %@", first, (unsigned long)sub.count,
+                 [sub subarrayWithRange:NSMakeRange(0, sub.count > 12 ? 12 : sub.count)]);
+    }
+    dstm_log(@"[path] 工坊目录=%@", ws);
+
+    for (NSString *fn in [NSArray arrayWithObjects:@"manifest.dat", @".extmods_list", @"modsettings.lua", nil]) {
+        NSString *fp = [root stringByAppendingPathComponent:fn];
+        NSData *dd = [NSData dataWithContentsOfFile:fp];
+        if (!dd) { dstm_log(@"[path] %@ 不存在", fn); continue; }
+        NSString *magic = dd.length >= 8 ? [[NSString alloc] initWithBytes:dd.bytes length:8 encoding:NSUTF8StringEncoding] : nil;
+        NSString *snip = dd.length <= 180 ? [[NSString alloc] initWithData:dd encoding:NSUTF8StringEncoding] : nil;
+        dstm_log(@"[path] %@ = %lu B magic=%@%@", fn, (unsigned long)dd.length,
+                 magic ?: @"-", snip ? [@" text=" stringByAppendingString:snip] : @"");
+    }
+}
+
 static void dstm_do_start(id self, id cb, const char *tag) {
     dstm_log(@"start ALLOWED (%@ day=%@ v=%ld) via %s", @"manifest", g_manifest_day,
              (long)g_manifest_version, tag);
+    dstm_manifest_migrate();
+    dstm_path_diag();
     NSInteger moved = dstm_migrate_mod_dirs();
     if (moved) dstm_log(@"start: 已把 %ld 个中文目录模组改名为 workshop-*", (long)moved);
     dstm_mods_diag("pre-start");
