@@ -65,6 +65,10 @@ static int dstm_is_disabled_dir(NSString *dir);
 static void dstm_refresh_modsettings(void);
 static void dstm_manifest_migrate(void);
 static void dstm_path_diag(void);
+static void dstm_write_marker(NSString *dir, NSString *idv, NSString *nm);
+static NSDictionary *dstm_marker_of(NSString *leaf);
+static NSString *dstm_marker_name(NSString *leaf);
+static void dstm_link_mods_roots(void);
 
 static void dstm_log_sha(const char *tag) {
     int st = cm_sha_status();
@@ -484,6 +488,11 @@ static void dstm_lib_list(id self, id cb) {
             if (!mid.length) continue;
             NSString *dn = dstm_dir_name(nm, mid, mid, mid);
             BOOL inst = [localDirs containsObject:dn];
+            if (inst) {   /* 标记存在且 id 不同 -> 那是另一个同工坊号模组占的目录 */
+                NSDictionary *mk = dstm_marker_of(dn);
+                NSString *mkId = [mk[@"id"] isKindOfClass:[NSString class]] ? mk[@"id"] : nil;
+                if (mkId.length && ![mkId isEqualToString:mid]) inst = NO;
+            }
             BOOL onDisk = inst && !dstm_is_disabled_dir(dn);
             [items addObject:@{
                 @"n": nm, @"u": mid, @"mid": mid, @"p": @"", @"src": @"cloud",
@@ -797,6 +806,7 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
                 [badNames addObject:[NSString stringWithFormat:@"解压「%@」失败(rc=%d)", nm, rc]];
                 continue;
             }
+            dstm_write_marker(dest, (usedId.length ? usedId : md), nm);
             dstm_fix_single_root(dest);
             if (wasDisabled) {
                 /* 覆盖更新保留原来的禁用状态 */
@@ -985,6 +995,10 @@ static void dstm_controlled_room_mods(id self, id cb, NSDictionary *m) {
             NSMutableDictionary *row = [NSMutableDictionary dictionary];
             row[@"mid"] = ws;
             row[@"id"] = ws;
+            {   /* 安装标记的名字优先：可区分同工坊号的两个模组 */
+                NSString *mnk = dstm_marker_name(ws);
+                if (mnk.length) hitName = mnk;
+            }
             row[@"title"] = hitName ?: ws;
             row[@"dir_name"] = ws;
             row[@"req_dir"] = ws;
@@ -1177,10 +1191,76 @@ static void dstm_path_diag(void) {
     }
 }
 
+/* 引擎日志里 "模组目录 ../mods/（外置）" 是相对路径，基准是进程运行时 CWD
+ * （v24 实测 getcwd = .app 包内，所以 ../mods 打不到 Documents 里的模组）。
+ * libmodmgr 的 mm_redirect(0xe8ab8) 相对分支只认 "../unsafedata/..."，帮不上。
+ * 这里把 ../mods 所有可能的可写落点都做成指向真实模组目录的符号链接。 */
+/* 安装标记 .dstm_mod.json：记录服务端 id 与显示名。
+ * 需要它是因为同一工坊号可被两个模组共用（实测 workshop-3322803908 =
+ * 云霄国度 / 云霄国度-五穿），只按目录名判断会把两者当成同一个，名字就串了。 */
+static void dstm_write_marker(NSString *dir, NSString *idv, NSString *nm) {
+    if (!dir.length || !idv.length) return;
+    NSString *mf = [dir stringByAppendingPathComponent:@".dstm_mod.json"];
+    NSData *d = [NSJSONSerialization dataWithJSONObject:@{@"id": idv, @"name": (nm.length ?: idv)}
+                                          options:0 error:nil];
+    if (d) [d writeToFile:mf atomically:YES];
+}
+
+static NSDictionary *dstm_marker_of(NSString *leaf) {
+    if (!leaf.length) return nil;
+    NSString *root = dstm_mods_root();
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray *tries = @[leaf, [leaf stringByAppendingString:@".disabled"], [leaf stringByAppendingString:@".off"]];
+    for (NSString *c in tries) {
+        NSString *mf = [[root stringByAppendingPathComponent:c] stringByAppendingPathComponent:@".dstm_mod.json"];
+        if (![fm fileExistsAtPath:mf]) continue;
+        NSData *d = [NSData dataWithContentsOfFile:mf];
+        id j = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+        if ([j isKindOfClass:[NSDictionary class]]) return j;
+    }
+    return nil;
+}
+
+static NSString *dstm_marker_name(NSString *leaf) {
+    NSDictionary *m = dstm_marker_of(leaf);
+    return [m[@"name"] isKindOfClass:[NSString class]] ? m[@"name"] : nil;
+}
+
+static void dstm_link_mods_roots(void) {
+    NSString *real = dstm_mods_root();
+    NSString *data = NSHomeDirectory();
+    NSArray *cands = @[ [data stringByAppendingPathComponent:@"Documents/mods"],
+                        [data stringByAppendingPathComponent:@"mods"],
+                        [data stringByAppendingPathComponent:@"Library/mods"],
+                        [data stringByAppendingPathComponent:@"Library/Caches/mods"],
+                        [data stringByAppendingPathComponent:@"tmp/mods"] ];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *pth in cands) {
+        if ([fm fileExistsAtPath:pth]) {
+            NSString *tgt = [fm destinationOfSymbolicLinkAtPath:pth error:nil];
+            dstm_log(@"[link] \u5df2\u5b58\u5728 %@ -> %@", pth, tgt ?: @"(real dir, keep)");
+            continue;
+        }
+        NSString *par = [pth stringByDeletingLastPathComponent];
+        [fm createDirectoryAtPath:par withIntermediateDirectories:YES attributes:nil error:nil];
+        NSError *e = nil;
+        if ([fm createSymbolicLinkAtPath:pth withDestinationPath:real error:&e])
+            dstm_log(@"[link] OK %@", pth);
+        else
+            dstm_log(@"[link] fail %@: %@", pth, e.localizedDescription);
+    }
+}
+
+/* 引擎日志里 "模组目录 ../mods/（外置）" 是相对路径，基准是进程运行时 CWD
+ * （v24 实测 getcwd = .app 包内，所以 ../mods 打不到 Documents 里的模组）。
+ * libmodmgr 的 mm_redirect(0xe8ab8) 相对分支只认 "../unsafedata/..."，帮不上。
+ * 这里把 ../mods 所有可能的可写落点都做成指向真实模组目录的符号链接。 */
+
 static void dstm_do_start(id self, id cb, const char *tag) {
     dstm_log(@"start ALLOWED (%@ day=%@ v=%ld) via %s", @"manifest", g_manifest_day,
              (long)g_manifest_version, tag);
     dstm_manifest_migrate();
+    dstm_link_mods_roots();
     dstm_path_diag();
     NSInteger moved = dstm_migrate_mod_dirs();
     if (moved) dstm_log(@"start: 已把 %ld 个中文目录模组改名为 workshop-*", (long)moved);
@@ -1202,6 +1282,8 @@ static void dstm_do_start(id self, id cb, const char *tag) {
                        dispatch_get_main_queue(), ^{
             dstm_log(@"[sha] start+%.0fs %s", after, cm_sha_diag());
             if (i == 2) dstm_mods_diag("start+20s");
+            if (i == 2) dstm_path_diag();   /* 引擎跑起来后的 CWD 才是真相 */
+            if (i == 2) dstm_path_diag();   /* 引擎跑起来后的 CWD 才是真相 */
         });
     }
     ((void (*)(void))(base + 0xa4804UL))();
