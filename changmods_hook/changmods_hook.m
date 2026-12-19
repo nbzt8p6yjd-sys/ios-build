@@ -257,8 +257,8 @@ static void dstm_auth_sync(id self, id cb, NSDictionary *msg) {
     id tv = msg[@"token"];
     NSString *tok = [tv isKindOfClass:[NSString class]] ? tv : @"";
     g_token = tok.length ? tok : nil;
-    dstm_log(@"cmd auth_sync -> %@/api/game_check (token=%lu chars)", kBase, (unsigned long)tok.length);
-    NSString *url = [[kBase stringByAppendingString:@"/api/game_check"] stringByAppendingString:dstm_tok_query()];
+    dstm_log(@"cmd auth_sync -> %@/api/game_sync (token=%lu chars)", kBase, (unsigned long)tok.length);
+    NSString *url = [[kBase stringByAppendingString:@"/api/game_sync"] stringByAppendingString:dstm_tok_query()];
     dstm_get(url, ^(NSInteger status, NSData *data, NSError *err) {
         NSDictionary *j = err ? nil : dstm_json(data);
         NSDictionary *out;
@@ -268,11 +268,15 @@ static void dstm_auth_sync(id self, id cb, NSDictionary *msg) {
         } else if (status == 200 && j && [j[@"ok"] boolValue]) {
             NSDateFormatter *df = [[NSDateFormatter alloc] init];
             df.dateFormat = @"yyyy-MM-dd";
-            NSString *day = [df stringFromDate:[NSDate date]];
-            NSString *user = [j[@"user"] isKindOfClass:[NSString class]] ? j[@"user"] : kNick;
-            dstm_log(@"auth_sync PASSED user=%@ pass_date=%@ catalog=%ld", user, day, (long)g_catalog_count);
+            NSString *day = [j[@"pass_date"] isKindOfClass:[NSString class]] ? j[@"pass_date"] : [df stringFromDate:[NSDate date]];
+            NSString *user = [j[@"uid"] isKindOfClass:[NSString class]] ? j[@"uid"] : ([j[@"nick"] isKindOfClass:[NSString class]] ? j[@"nick"] : kNick);
+            NSString *ticket = [j[@"ticket"] isKindOfClass:[NSString class]] ? j[@"ticket"] : @"";
+            NSInteger cnt = [j[@"catalog_count"] isKindOfClass:[NSNumber class]] ? [j[@"catalog_count"] integerValue] : g_catalog_count;
+            g_catalog_count = cnt;
+            dstm_log(@"auth_sync PASSED user=%@ pass_date=%@ ticket=%@ sync_count=%@ catalog=%ld",
+                     user, day, ticket, j[@"sync_count"] ?: @0, (long)g_catalog_count);
             out = @{@"ok": @YES, @"logged": @YES, @"pass_ok": @YES, @"pass_date": day,
-                    @"nick": user, @"catalog_count": @(g_catalog_count)};
+                    @"nick": user, @"ticket": ticket, @"catalog_count": @(g_catalog_count)};
         } else {
             NSString *em = (j && [j[@"error"] isKindOfClass:[NSString class]]) ? j[@"error"] : nil;
             if (!em.length) em = (status == 401 || status == 403) ? @"请先登录云账号" : [NSString stringWithFormat:@"云服务器验证失败(%ld)", (long)status];
@@ -414,15 +418,22 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
 }
 
 static void dstm_check_updates(id self, id cb) {
-    dstm_log(@"cmd check_updates -> cloud");
-    NSString *url = [[kBase stringByAppendingString:@"/api/game_mods"] stringByAppendingString:dstm_tok_query()];
+    dstm_log(@"cmd check_updates -> cloud game_sync");
+    NSString *url = [[kBase stringByAppendingString:@"/api/game_sync"] stringByAppendingString:dstm_tok_query()];
     dstm_get(url, ^(NSInteger status, NSData *data, NSError *err) {
         NSDictionary *j = (status == 200 && !err) ? dstm_json(data) : nil;
         NSMutableDictionary *out = [NSMutableDictionary dictionary];
         out[@"updates"] = @[];
-        if (j) {
+        if (j && [j[@"ok"] boolValue]) {
             if ([j[@"notice"] isKindOfClass:[NSString class]]) out[@"notice"] = j[@"notice"];
             if ([j[@"notice_date"] isKindOfClass:[NSString class]]) out[@"notice_date"] = j[@"notice_date"];
+            if ([j[@"ticket"] isKindOfClass:[NSString class]]) out[@"sync_ticket"] = j[@"ticket"];
+            if ([j[@"pass_date"] isKindOfClass:[NSString class]]) out[@"sync_date"] = j[@"pass_date"];
+            if ([j[@"sync_count"] isKindOfClass:[NSNumber class]]) out[@"sync_count"] = j[@"sync_count"];
+            dstm_log(@"check_updates sync ticket=%@ date=%@ count=%@",
+                     j[@"ticket"] ?: @"", j[@"pass_date"] ?: @"", j[@"sync_count"] ?: @0);
+        } else {
+            dstm_log(@"check_updates sync failed status=%ld", (long)status);
         }
         dstm_reply(self, cb, out);
     });
