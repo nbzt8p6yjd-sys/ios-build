@@ -15,6 +15,9 @@ clang $COMMON -DCM_NO_INTERPOSE -c changmods.c -o changmods.o
 # 2) hook（ObjC runtime）—— 需要 -fobjc-arc
 clang $COMMON -fobjc-arc -c changmods_hook.m -o changmods_hook.o
 
+# 2b) CC_SHA256 interpose（让 0xeb0b0 自检看到原版 __text 哈希）
+clang $COMMON -c changmods_sha.c -o changmods_sha.o
+
 # 3) 链接成一个 dylib
 #    不加 libmodmgr 静态依赖：hook 用 objc_getClass 运行时找类，
 #    主程序本身 LC_LOAD_DYLIB 了 libmodmgr，它必然先加载、类已注册。
@@ -24,7 +27,7 @@ clang -arch arm64 -target arm64-apple-ios12.0 -isysroot "$SDK" \
   -lz \
   -install_name '@executable_path/Frameworks/ChangMods.dylib' \
   -undefined dynamic_lookup \
-  changmods.o changmods_hook.o \
+  changmods.o changmods_hook.o changmods_sha.o \
   -o ChangMods.dylib
 
 echo "=== built ==="
