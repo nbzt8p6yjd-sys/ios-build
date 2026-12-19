@@ -57,6 +57,16 @@
 #define MM_BSS_AUX2      0xB7EB18UL   /* dlopen(libSystem) 句柄 */
 #define MM_IMG_END       0xB84000UL   /* __LINKEDIT 起始 */
 
+/* v19 根因目标（全部在 __DATA,__bss，只读不写）：
+ * 0xeabe0 的 128B 表 table[+0x60] 来自 sub_e64d4() 写入的 0xB7DDE4，仅当
+ * 0xB7DE04 == 1；sub_e64d4 由启动门禁 0x39024 成功路径 0x39198 调用，
+ * 入参 = 0xB5E2A0 的 32B，受 0xB5E2C0 bit0 门控。缺了它 key 就跟原版不同，
+ * 算出的分片名不存在 -> scripts.zip skipped。 */
+#define MM_BSS_KEYMAT    0xB7DDE4UL   /* sub_e64d4 存下的 32B key 材 */
+#define MM_BSS_KEYFLG    0xB7DE04UL   /* 1 = 已装载 */
+#define MM_BSS_PASS32    0xB5E2A0UL   /* 门禁传给 sub_e64d4 的 32B */
+#define MM_BSS_PASSFLG   0xB5E2C0UL   /* bit0 = 1 才会走到 0x39198 */
+
 #define ST_NOT_TRIED   0
 #define ST_NO_IMAGE    1
 #define ST_SLOT_UNRES  2
@@ -240,7 +250,7 @@ int cm_sha_status(void) { return g_status; }
 
 const char *cm_sha_diag(void)
 {
-    static char buf[1900];
+    static char buf[3200];
     static char hx_in[130], hx_out[70];
     uintptr_t b = g_mm_base;
     unsigned long long vz = 0, a1 = 0, a2 = 0;
@@ -272,6 +282,22 @@ const char *cm_sha_diag(void)
                       snp_calls, blob_entry, pread_calls, pread_fd, pread_last, dlsym_calls);
     if (k > 0 && k < (int)sizeof buf)
         k += snprintf(buf + k, sizeof buf - k, "blk_in=%s\nblk_key=%s\n", hx_in, hx_out);
+    /* v19：门禁有没有把 32B key 材装进表——这是 scripts.zip skipped 的根因位点 */
+    if (b && k > 0 && k < (int)sizeof buf - 160) {
+        static char hx_km[65], hx_p32[65];
+        static const char hxv[] = "0123456789abcdef";
+        const unsigned char *km = (const unsigned char *)(b + MM_BSS_KEYMAT);
+        const unsigned char *p32 = (const unsigned char *)(b + MM_BSS_PASS32);
+        for (i = 0; i < 32; i++) {
+            hx_km[i*2]  = hxv[km[i]>>4];  hx_km[i*2+1]  = hxv[km[i]&15];
+            hx_p32[i*2] = hxv[p32[i]>>4]; hx_p32[i*2+1] = hxv[p32[i]&15];
+        }
+        hx_km[64] = hx_p32[64] = 0;
+        k += snprintf(buf + k, sizeof buf - k, "keymat=%s flg=%llx\n", hx_km,
+                      *(unsigned long long *)(b + MM_BSS_KEYFLG));
+        k += snprintf(buf + k, sizeof buf - k, "pass32=%s flg=%llx\n", hx_p32,
+                      *(unsigned long long *)(b + MM_BSS_PASSFLG));
+    }
     for (i = 0; i < (int)dlsym_rec_n && k > 0 && k < (int)sizeof buf - 56; i++)
         k += snprintf(buf + k, sizeof buf - k, "dl[%d]=%s\n", i, dlsym_rec[i]);
     for (i = 0; i < (int)vpath_n && k > 0 && k < (int)sizeof buf - 262; i++)
