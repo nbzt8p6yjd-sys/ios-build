@@ -137,7 +137,6 @@ static int list_ok(const char *name)
  * 条件：标记前必须是串首或 '/'；标记后必须是 '/' 或串尾；剩余部分不得含 ".."。
  * 返回 1 表示 out 写入成功；*pflag(若非空)同步置 1。
  */
-#if defined(CM_MODS_HOOKS) && CM_MODS_HOOKS
 
 
 static char g_note[512];
