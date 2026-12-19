@@ -568,6 +568,38 @@ static void dstm_check_updates(id self, id cb) {
     });
 }
 
+/* ---------------- 原生启动管线桥接 ----------------
+ * libmodmgr 的 JS 命令「start」在原生 handle: 里还有一层本地状态检查（依赖夸克每日
+ * 校验流程留下的标志位），云端模式不经过它，直接驱动原生启动管线：
+ *   1) 0x93830(32B key)  建好 v5 session sk（写 b5dd58，置 b5e2c0=1）
+ *   2) 回复 JS 空包（UI 显示启动中）
+ *   3) 0xa4804() 置 b5b958=1 并派发 ktex 预扫 → 0x39024 启动函数（4 条门禁分支已在
+ *      IPA 的 libmodmgr.dylib 内磁盘级 NOP 掉）
+ */
+static uintptr_t dstm_libmodmgr_base(void) {
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char *nm = _dyld_get_image_name(i);
+        if (nm && strstr(nm, "libmodmgr.dylib")) {
+            return (uintptr_t)_dyld_get_image_header(i);
+        }
+    }
+    return 0;
+}
+
+static void dstm_seed_v5_session(uintptr_t base) {
+    void **pObj = (void **)(base + 0xb5dd58);
+    uint8_t *pHasKey = (uint8_t *)(base + 0xb5e2c0);
+    if (*pObj != NULL && *pHasKey != 0) {
+        dstm_log(@"v5 session already present (obj=%p)", *pObj);
+        return;
+    }
+    uint8_t key[32];
+    for (int i = 0; i < 32; i++) key[i] = (uint8_t)(0x5A ^ (i * 37 + 11));
+    typedef void (*seed_fn)(void *);
+    ((seed_fn)(base + 0x93830))((void *)key);
+    dstm_log(@"v5 session seeded: obj=%p hasKey=%d", *pObj, (int)*pHasKey);
+}
+
 static void dstm_handle(id self, SEL _cmd, id msg) {
     if ([msg isKindOfClass:[NSDictionary class]]) {
         NSDictionary *m = (NSDictionary *)msg;
@@ -587,8 +619,16 @@ static void dstm_handle(id self, SEL _cmd, id msg) {
                     dstm_reply(self, cb, @{@"error": reason ?: @"请先同步今日云端清单后再启动游戏", @"need_sync": @YES});
                     return;
                 }
-                dstm_log(@"start ALLOWED (manifest day=%@ v=%ld)", g_manifest_day, (long)g_manifest_version);
-                if (g_orig_handle) ((void (*)(id, SEL, id))g_orig_handle)(self, _cmd, msg);
+                dstm_log(@"start ALLOWED (manifest day=%@ v=%ld) -> native pipeline", g_manifest_day, (long)g_manifest_version);
+                uintptr_t base = dstm_libmodmgr_base();
+                if (!base) {
+                    dstm_log(@"start: libmodmgr base NOT FOUND");
+                    dstm_reply(self, cb, @{@"error": @"启动器组件未就绪，请重启后再试"});
+                    return;
+                }
+                dstm_seed_v5_session(base);
+                dstm_reply(self, cb, @{});
+                ((void (*)(void))(base + 0xa4804UL))();
                 return;
             }
             if ([cmd hasPrefix:@"qk_"]) {
