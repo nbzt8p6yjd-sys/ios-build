@@ -38,6 +38,7 @@ static NSInteger g_catalog_count = 0;
 static volatile int g_cancel_download = 0;
 static NSObject *g_log_lock = nil;
 static NSString *g_token = nil;
+static NSArray *g_catalog_cache = nil;   /* /api/game_mods 目录，用于中文名->workshop id */
 
 /* v17: CC_SHA256 槽补丁的自诊断（实现见 changmods_sha.c） */
 extern int cm_install_sha_hook(void);
@@ -489,6 +490,7 @@ static void dstm_lib_list(id self, id cb) {
             }];
         }
         g_catalog_count = (NSInteger)items.count;
+        g_catalog_cache = [mods copy];
         NSString *nick = [j[@"nick"] isKindOfClass:[NSString class]] ? j[@"nick"] : kNick;
         dstm_log(@"lib_list reply %lu items", (unsigned long)items.count);
         dstm_reply(self, cb, @{@"items": items, @"updated_at": @"", @"logged": @YES,
@@ -659,6 +661,12 @@ static void dstm_refresh_modsettings(void) {
     for (NSString *nm in names) [body appendFormat:@"\t\t[\"%@\"]=true,\n", nm];
     [body appendString:@"\t},\n\tdisabled_reason={},\n}\n"];
     NSString *path = [root stringByAppendingPathComponent:@"modsettings.lua"];
+    if (![fm fileExistsAtPath:path]) {
+        /* 原版可用设备日志同样 "could not load modsettings"，却仍能发现模组：
+         * 说明发现靠目录本身，不需要这个文件。不新建，避免引入回归。 */
+        dstm_log(@"modsettings.lua 不存在，保持引擎默认（发现即启用），不新建");
+        return;
+    }
     NSError *e = nil;
     if (![body writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&e])
         dstm_log(@"modsettings 写入失败: %@", e.localizedDescription);
@@ -689,6 +697,65 @@ static int dstm_is_disabled_dir(NSString *dir) {
     if ([fm fileExistsAtPath:[root stringByAppendingPathComponent:dir]]) return 0;
     return ([fm fileExistsAtPath:[root stringByAppendingPathComponent:[dir stringByAppendingString:@".disabled"]]] ||
             [fm fileExistsAtPath:[root stringByAppendingPathComponent:[dir stringByAppendingString:@".off"]]]) ? 1 : 0;
+}
+
+/* v23：把 v21/v22 之前装在 mods/<中文名>/ 的模组改名成引擎认的 workshop 目录名。
+ * 证据：20:23:54 那次启动（3 个模组已装好、libmodmgr 侧 mod_adapt mods=3 / fastfs 93 entries）
+ * 引擎仍报 [CHANG:source] 模组目录 ../mods/（外置）：0 个，
+ * 而原版设备里同一个目录是 "workshop-3710782781" 且报 1 个。 */
+static NSInteger dstm_migrate_mod_dirs(void) {
+    NSArray *cat = g_catalog_cache;
+    NSString *root = dstm_mods_root();
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (!cat.count) { dstm_log(@"migrate: 尚无云端目录缓存，跳过（下次启动会再试）"); return 0; }
+    NSArray *all = [fm contentsOfDirectoryAtPath:root error:nil];
+    NSInteger moved = 0;
+    for (NSString *d in all) {
+        if ([d hasPrefix:@"."] || [d hasPrefix:@"workshop-"] || [d hasPrefix:@"ws-"]) continue;
+        if (!dstm_is_mod_dir(root, d)) continue;
+        for (id mo in cat) {
+            if (![mo isKindOfClass:[NSDictionary class]]) continue;
+            NSString *mn = [mo[@"name"] isKindOfClass:[NSString class]] ? mo[@"name"] : @"";
+            NSString *mi = [mo[@"id"] isKindOfClass:[NSString class]] ? mo[@"id"] : @"";
+            NSString *mu = [mo[@"u"] isKindOfClass:[NSString class]] ? mo[@"u"] : @"";
+            if (!mn.length || ![mn isEqualToString:d]) continue;
+            NSString *target = dstm_dir_name(mn, mi, mu, mi);
+            if (!target.length || [target isEqualToString:d]) break;
+            NSString *src = [root stringByAppendingPathComponent:d];
+            NSString *dstp = [root stringByAppendingPathComponent:target];
+            if ([fm fileExistsAtPath:dstp]) {
+                dstm_log(@"migrate 跳过「%@」：目标 %@ 已存在", d, target);
+                break;
+            }
+            NSError *e = nil;
+            if ([fm moveItemAtPath:src toPath:dstp error:&e]) {
+                moved++;
+                dstm_log(@"migrate: 「%@」 -> %@", d, target);
+            } else {
+                dstm_log(@"migrate 失败「%@」: %@", d, e.localizedDescription ?: @"?");
+            }
+            break;
+        }
+    }
+    return moved;
+}
+
+/* 启动前把 mods 目录的真实样子打出来，免得下次还要靠猜 */
+static void dstm_mods_diag(const char *tag) {
+    NSString *root = dstm_mods_root();
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray *all = [fm contentsOfDirectoryAtPath:root error:nil];
+    NSInteger nmods = 0, nws = 0;
+    NSMutableString *sample = [NSMutableString string];
+    for (NSString *d in all) {
+        if (!dstm_is_mod_dir(root, d)) continue;
+        nmods++;
+        int isws = ([d hasPrefix:@"workshop-"] || [d hasPrefix:@"ws-"]) ? 1 : 0;
+        if (isws) nws++;
+        if (sample.length < 200) [sample appendFormat:@" [%@]%d", d, isws];
+    }
+    dstm_log(@"[mods:%s] 条目=%lu 模组目录=%ld 工坊命名=%ld 样例:%@",
+             tag, (unsigned long)all.count, (long)nmods, (long)nws, sample);
 }
 
 static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
@@ -1022,6 +1089,35 @@ static void dstm_enable_mods_batch(id self, id cb, NSDictionary *m) {
     dstm_reply(self, cb, @{@"ok": @(errs.count == 0), @"errors": errs, @"enabled": @(turned)});
 }
 
+/* 真正放行启动：迁移中文目录 -> 工坊目录、打印 mods 现状、纠正哈希、走原生管线 */
+static void dstm_do_start(id self, id cb, const char *tag) {
+    dstm_log(@"start ALLOWED (%@ day=%@ v=%ld) via %s", @"manifest", g_manifest_day,
+             (long)g_manifest_version, tag);
+    NSInteger moved = dstm_migrate_mod_dirs();
+    if (moved) dstm_log(@"start: 已把 %ld 个中文目录模组改名为 workshop-*", (long)moved);
+    dstm_mods_diag("pre-start");
+    uintptr_t base = dstm_libmodmgr_base();
+    if (!base) {
+        dstm_log(@"start: libmodmgr base NOT FOUND");
+        dstm_reply(self, cb, @{@"error": @"启动器组件未就绪，请重启后再试"});
+        return;
+    }
+    dstm_seed_v5_session(base);
+    dstm_reply(self, cb, @{});
+    /* v17: 启动后定期快照 sha 槽状态与 g_vzip_size，定位 scripts.zip skipped 的层级 */
+    if (cm_sha_status() != g_sha_logged_status) dstm_log_sha("pre-start");
+    else dstm_log(@"[sha] pre-start %s", cm_sha_diag());
+    for (int i = 0; i < 3; i++) {
+        double after = (i == 0) ? 2.0 : (i == 1 ? 8.0 : 20.0);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(after * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            dstm_log(@"[sha] start+%.0fs %s", after, cm_sha_diag());
+            if (i == 2) dstm_mods_diag("start+20s");
+        });
+    }
+    ((void (*)(void))(base + 0xa4804UL))();
+}
+
 static void dstm_handle(id self, SEL _cmd, id msg) {
     if ([msg isKindOfClass:[NSDictionary class]]) {
         NSDictionary *m = (NSDictionary *)msg;
@@ -1042,33 +1138,27 @@ static void dstm_handle(id self, SEL _cmd, id msg) {
                 return;
             }
             if ([cmd isEqualToString:@"start"]) {
-                /* 真实每日同步门禁：本地必须有服务器今日下发且签名匹配的清单才放行启动 */
                 NSString *reason = nil;
-                if (!dstm_manifest_valid_today(&reason)) {
-                    dstm_log(@"start BLOCKED by cloud daily gate: %@", reason);
-                    dstm_reply(self, cb, @{@"error": reason ?: @"请先同步今日云端清单后再启动游戏", @"need_sync": @YES});
+                if (dstm_manifest_valid_today(&reason)) { dstm_do_start(self, cb, "gate-ok"); return; }
+                /* v23：清单过期时不再直接弹"请先同步"，先自动补一次同步再判定。
+                 * 触发场景：重装 App（Documents 被清）或跨天后直接进房间。 */
+                if (!g_token.length) {
+                    dstm_log(@"start BLOCKED: 清单无效且无云账号 token (%@)", reason);
+                    dstm_reply(self, cb, @{@"error": @"请先登录云账号并点「同步」，再启动游戏",
+                                           @"need_sync": @YES, @"need_login": @YES});
                     return;
                 }
-                dstm_log(@"start ALLOWED (manifest day=%@ v=%ld) -> native pipeline", g_manifest_day, (long)g_manifest_version);
-                uintptr_t base = dstm_libmodmgr_base();
-                if (!base) {
-                    dstm_log(@"start: libmodmgr base NOT FOUND");
-                    dstm_reply(self, cb, @{@"error": @"启动器组件未就绪，请重启后再试"});
-                    return;
-                }
-                dstm_seed_v5_session(base);
-                dstm_reply(self, cb, @{});
-                /* v17: 启动后定期快照 sha 槽状态与 g_vzip_size，定位 scripts.zip skipped 的层级 */
-                if (cm_sha_status() != g_sha_logged_status) dstm_log_sha("pre-start");
-                else dstm_log(@"[sha] pre-start %s", cm_sha_diag());
-                for (int i = 0; i < 3; i++) {
-                    double after = (i == 0) ? 2.0 : (i == 1 ? 8.0 : 20.0);
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(after * NSEC_PER_SEC)),
-                                   dispatch_get_main_queue(), ^{
-                        dstm_log(@"[sha] start+%.0fs %s", after, cm_sha_diag());
+                dstm_log(@"start gate stale(%@) -> 自动补同步", reason);
+                dstm_fetch_manifest(nil, nil, ^(BOOL ok2, NSDictionary *j2, NSString *err2) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        NSString *r2 = nil;
+                        if (dstm_manifest_valid_today(&r2)) { dstm_do_start(self, cb, "gate-after-sync"); return; }
+                        dstm_log(@"start BLOCKED after auto sync: %@", err2 ?: r2);
+                        dstm_reply(self, cb, @{@"error": [NSString stringWithFormat:
+                                    @"自动同步今日云端清单失败：%@，请手动点「同步」",
+                                    err2 ?: r2 ?: @"未知原因"], @"need_sync": @YES});
                     });
-                }
-                ((void (*)(void))(base + 0xa4804UL))();
+                });
                 return;
             }
             if ([cmd hasPrefix:@"qk_"]) {
