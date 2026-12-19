@@ -136,6 +136,7 @@ static int list_ok(const char *name)
  * 条件：标记前必须是串首或 '/'；标记后必须是 '/' 或串尾；剩余部分不得含 ".."。
  * 返回 1 表示 out 写入成功；*pflag(若非空)同步置 1。
  */
+#if defined(CM_CHAIN_HOOKS) && CM_CHAIN_HOOKS
 /* ---------- v29：链式转发给 libmodmgr 自己的 hook 实体 ----------
  * libmodmgr 的 __DATA,__interpose 实测有 5 条（镜像偏移）：
  *   open 0xE668C / fopen 0xE6764 / stat 0xE6954 / lstat 0xE6968 / access 0xE697C
@@ -197,6 +198,8 @@ static int mm_access_c(const char *p, int m) {
     if (g_mm[MM_ACCESS]) return ((int (*)(const char *, int))g_mm[MM_ACCESS])(p, m);
     return access(p, m);
 }
+
+#endif
 
 static char g_note[512];
 static int g_notes = 0;
@@ -319,7 +322,11 @@ int my_open(const char *path, int flags, ...)
             return open(buf, flags, mode);
         }
     }
-    return mm_open_c(path, flags, mode);
+#if defined(CM_CHAIN_HOOKS) && CM_CHAIN_HOOKS
+        return mm_open_c(path, flags, mode);
+#else
+    return open(path, flags, mode);
+#endif
 }
 
 /* 0x4130 - 仅对只读模式(首字符 'r' 且不含 '+')生效 */
@@ -337,7 +344,11 @@ FILE *my_fopen(const char *path, const char *mode)
         if (redirect2(path, buf, NULL) && stat(buf, &st) == 0)
             return fopen(buf, mode);
     }
-    return mm_fopen_c(path, mode);
+#if defined(CM_CHAIN_HOOKS) && CM_CHAIN_HOOKS
+        return mm_fopen_c(path, mode);
+#else
+    return fopen(path, mode);
+#endif
 }
 
 /* 0x4290 */
@@ -353,7 +364,11 @@ int my_stat(const char *path, struct stat *sb)
     }
     if (redirect2(path, buf, NULL) && stat(buf, &tmp) == 0)
         path = buf;
-    return mm_stat_c(path, sb);
+#if defined(CM_CHAIN_HOOKS) && CM_CHAIN_HOOKS
+        return mm_stat_c(path, sb);
+#else
+    return stat(path, sb);
+#endif
 }
 
 /* 0x4398 - 与 my_stat 同构，最后走 lstat */
@@ -369,7 +384,11 @@ int my_lstat(const char *path, struct stat *sb)
     }
     if (redirect2(path, buf, NULL) && stat(buf, &tmp) == 0)
         path = buf;
-    return mm_lstat_c(path, sb);
+#if defined(CM_CHAIN_HOOKS) && CM_CHAIN_HOOKS
+        return mm_lstat_c(path, sb);
+#else
+    return lstat(path, sb);
+#endif
 }
 
 /* 0x44a0 - 要求写权限(W_OK)时不重定向 */
@@ -387,7 +406,11 @@ int my_access(const char *path, int mode)
         if (redirect2(path, buf, NULL) && stat(buf, &tmp) == 0)
             path = buf;
     }
-    return mm_access_c(path, mode);
+#if defined(CM_CHAIN_HOOKS) && CM_CHAIN_HOOKS
+        return mm_access_c(path, mode);
+#else
+    return access(path, mode);
+#endif
 }
 
 /* ---- 2) 目录三件套：成对打开 + 合并列举 */
