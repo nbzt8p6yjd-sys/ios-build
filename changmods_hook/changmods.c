@@ -199,7 +199,7 @@ static int redirect2(const char *path, char *out, int *pflag)
     if (g_notes < 16) {
         g_notes++;
         int n_ = snprintf(g_note, sizeof g_note,
-                          "[cm] opendir(%.60s) -> %.90s\n", path, buf);
+                          "[cm] redirect(%.60s) -> %.90s\n", path, out);
         if (n_ > 0) cm_log_write(g_note, (size_t)n_);
     }
 
