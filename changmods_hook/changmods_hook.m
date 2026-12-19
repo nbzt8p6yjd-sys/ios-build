@@ -69,6 +69,7 @@ static void dstm_write_marker(NSString *dir, NSString *idv, NSString *nm);
 static NSDictionary *dstm_marker_of(NSString *leaf);
 static NSString *dstm_marker_name(NSString *leaf);
 static void dstm_link_mods_roots(void);
+static void dstm_register_mod_root(const char *tag);
 static void dstm_fetch_native_manifest(void);
 static void dstm_try_bundle_mods(const char *tag);
 
@@ -837,6 +838,8 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
                 dstm_reply(self, cb, @{@"error": joined, @"errors": errors});
             } else {
                 dstm_log(@"lib_download done: %@", okNames);
+                dstm_register_mod_root("installed");
+                dstm_fetch_native_manifest();
                 dstm_reply(self, cb, @{@"ok": @YES, @"installed": okNames,
                                        @"cancelled": @(g_cancel_download != 0)});
             }
@@ -1343,13 +1346,35 @@ static void dstm_link_mods_roots(void) {
  * libmodmgr 的 mm_redirect(0xe8ab8) 相对分支只认 "../unsafedata/..."，帮不上。
  * 这里把 ../mods 所有可能的可写落点都做成指向真实模组目录的符号链接。 */
 
+/* v31：补回被连带砍掉的原生“模组根登记”。本轮从底包逐项实测的证据链：
+ *   - libmodmgr 里没有任何 chdir/fchdir 调用 ⇒ 引擎 CWD 不是关键；
+ *   - mm_redirect(0xE8AB8) 相对分支 0xE8C34-0xE8C5C 只认 ../unsafedata ⇒ 它不管 ../mods；
+ *   - 真正的登记函数 sub_e65d0（镜像内 0xE65D0）把字符串 strncpy 进映射根 0xB7DE14
+ *     （先取锁 0xB7DE10、cap 0x3FF），而全镜像只有一个调用点 0x54A68，位于函数
+ *     0x54460（1376 行）内，且该函数静态调用者为 0 ⇒ 只能经 ObjC 消息进入，
+ *     属于砍掉夸克时一并消失的原生环节。
+ * 原版真机（无 [DSTM-HOOK] 行）的模组同样落在 Documents/DoNotStarveTogether/mods，
+ * mod_adapt import 与 v28 逐字相同 ⇒ 底层一直是对的，缺的就是这一步。
+ * 零 interpose，只按原生约定调它自己的代码。 */
+static void dstm_register_mod_root(const char *tag) {
+    uintptr_t base = dstm_libmodmgr_base();
+    if (!base) { dstm_log(@"[reg:%s] libmodmgr 未加载", tag); return; }
+    const char *root = (const char *)(base + 0xB7DE14ULL);
+    size_t before = strlen(root);
+    NSString *mods = dstm_mods_root();
+    const char *cmods = [mods UTF8String];
+    if (!cmods) { dstm_log(@"[reg:%s] 路径转 UTF8 失败", tag); return; }
+    ((void (*)(const char *))((void *)(uintptr_t)(base + 0xE65D0ULL)))(cmods);
+    size_t after = strlen(root);
+    dstm_log(@"[reg:%s] 调 0xE65D0(%@) 映射根 strlen %zu -> %zu 现值=%.160s",
+             tag, mods, before, after, root);
+}
+
 static void dstm_do_start(id self, id cb, const char *tag) {
     dstm_log(@"start ALLOWED (%@ day=%@ v=%ld) via %s", @"manifest", g_manifest_day,
              (long)g_manifest_version, tag);
     dstm_manifest_migrate();
-    dstm_try_bundle_mods("pre");
-    dstm_fetch_native_manifest();
-    dstm_link_mods_roots();
+    dstm_register_mod_root("start");
     dstm_path_diag();
     NSInteger moved = dstm_migrate_mod_dirs();
     if (moved) dstm_log(@"start: 已把 %ld 个中文目录模组改名为 workshop-*", (long)moved);
