@@ -838,7 +838,6 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
                 dstm_reply(self, cb, @{@"error": joined, @"errors": errors});
             } else {
                 dstm_log(@"lib_download done: %@", okNames);
-                dstm_register_mod_root("installed");
                 dstm_fetch_native_manifest();
                 dstm_reply(self, cb, @{@"ok": @YES, @"installed": okNames,
                                        @"cancelled": @(g_cancel_download != 0)});
@@ -1374,7 +1373,7 @@ static void dstm_do_start(id self, id cb, const char *tag) {
     dstm_log(@"start ALLOWED (%@ day=%@ v=%ld) via %s", @"manifest", g_manifest_day,
              (long)g_manifest_version, tag);
     dstm_manifest_migrate();
-    dstm_register_mod_root("start");
+    /* v32：不再调 0xE65D0 —— 它会把原生 unsafedata 映射根(125B)覆盖成 mods(111B) */
     dstm_path_diag();
     NSInteger moved = dstm_migrate_mod_dirs();
     if (moved) dstm_log(@"start: 已把 %ld 个中文目录模组改名为 workshop-*", (long)moved);
