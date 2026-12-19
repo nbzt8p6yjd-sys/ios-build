@@ -50,6 +50,7 @@ struct cm_pair {
     DIR  *gamedir;     /* +0x08 原始目录(游戏包内)句柄                      */
     int   phase;       /* +0x10 0=读 moddir，1=moddir 耗尽后读 gamedir         */
 };
+static char g_logpath[320];
 static struct cm_pair g_m[CM_PAIR_SLOTS];
 
 /* ---- 小工具 */
@@ -134,6 +135,20 @@ static int list_ok(const char *name)
  * 条件：标记前必须是串首或 '/'；标记后必须是 '/' 或串尾；剩余部分不得含 ".."。
  * 返回 1 表示 out 写入成功；*pflag(若非空)同步置 1。
  */
+static char g_note[512];
+static int g_notes = 0;
+
+/* 直接写到原生 modmgr.log（用 open/write，不碰 stdio，避开与 fopen hook 的纠缠） */
+static void cm_log_write(const char *msg, size_t len)
+{
+    int fd;
+    if (!g_logpath[0] || len == 0) return;
+    fd = open(g_logpath, O_WRONLY | O_APPEND | O_CREAT, 0644);
+    if (fd < 0) return;
+    if (write(fd, msg, len) < 0) { /* 忽略 */ }
+    close(fd);
+}
+
 static int redirect2(const char *path, char *out, int *pflag)
 {
     const char *p, *rest;
@@ -179,6 +194,14 @@ static int redirect2(const char *path, char *out, int *pflag)
         snprintf(out, CM_REDIR_SIZE, CM_FMT_PLAIN, g_root);
     else
         snprintf(out, CM_REDIR_SIZE, CM_FMT_DIR_SLASH, g_root, rest);
+
+    /* v28 观测：引擎到底有没有通过 opendir 来过这里，一次说清 */
+    if (g_notes < 16) {
+        g_notes++;
+        int n_ = snprintf(g_note, sizeof g_note,
+                          "[cm] opendir(%.60s) -> %.90s\n", path, buf);
+        if (n_ > 0) cm_log_write(g_note, (size_t)n_);
+    }
 
     if (pflag)
         *pflag = 1;
@@ -461,6 +484,7 @@ static void changmods_init(void)
         return;
 
     snprintf(g_root, sizeof(g_root), CM_ROOT_FMT, home);
+    snprintf(g_logpath, sizeof(g_logpath), "%s/Documents/DoNotStarveTogether/logs/modmgr.log", home);
 
     /*
      * 注意：二进制里这里是
@@ -517,7 +541,19 @@ struct cm_interpose { const void *repl; const void *orig; };
  * 的 mkdir -p ~/Documents/DoNotStarveTogether/mods。去掉 interpose 表、保留
  * constructor，既消除冲突又保留目录，且对 dyld 两种 interpose 语义都成立。
  */
-#if !defined(CM_NO_INTERPOSE)
+#if defined(CM_DIR_HOOKS) && CM_DIR_HOOKS
+/* v28：只注册目录相关 4 条。
+ * 从 libmodmgr 镜像的 __DATA,__interpose 段实测出它只占 5 条
+ * （0xE668C open / 0xE6764 fopen / 0xE6954 stat / 0xE6968 lstat / 0xE697C access），
+ * 不含 opendir/readdir/closedir/rewinddir，所以这 4 条不存在抢注册，
+ * 不会重演“屏蔽虚拟 scripts.zip”（v13 skipped）和“全局 interpose 黑屏”（v15）。
+ * 目标：引擎 chdir 到 <bundle>/data 后用 "../mods/" 扫外置模组（v26 实测），
+ * 而 app 包对沙盒只读（v27 实测 symlink/mkdir 都被拒），所以只能在这里重定向。 */
+CM_INTERPOSE(my_opendir,   opendir);
+CM_INTERPOSE(my_readdir,   readdir);
+CM_INTERPOSE(my_closedir,  closedir);
+CM_INTERPOSE(my_rewinddir, rewinddir);
+#elif !defined(CM_NO_INTERPOSE)
 CM_INTERPOSE(my_open,      open);
 CM_INTERPOSE(my_fopen,     fopen);
 CM_INTERPOSE(my_stat,      stat);
