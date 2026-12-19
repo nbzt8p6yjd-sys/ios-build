@@ -69,6 +69,7 @@ static void dstm_write_marker(NSString *dir, NSString *idv, NSString *nm);
 static NSDictionary *dstm_marker_of(NSString *leaf);
 static NSString *dstm_marker_name(NSString *leaf);
 static void dstm_link_mods_roots(void);
+static void dstm_fetch_native_manifest(void);
 
 static void dstm_log_sha(const char *tag) {
     int st = cm_sha_status();
@@ -235,6 +236,7 @@ static void dstm_fetch_manifest(NSString *expectDay, NSString *expectSig,
         dstm_log(@"manifest saved: %lu bytes day=%@ v=%ld items=%lu sig=%@ -> mods/.dstm_cloud_manifest.json",
                  (unsigned long)data.length, day, (long)g_manifest_version,
                  (unsigned long)items.count, sig);
+        dstm_fetch_native_manifest();
         done(YES, j, nil);
     });
 }
@@ -1226,6 +1228,41 @@ static NSString *dstm_marker_name(NSString *leaf) {
     return [m[@"name"] isKindOfClass:[NSString class]] ? m[@"name"] : nil;
 }
 
+/* v26：拉 iOS 原生格式的每日清单（DSTMMF01 加密容器），原样落到 mods/manifest.dat。
+ * 这是 libmodmgr 唯一能解析的封装；v13~v23 我们往那里写的是自家 JSON（格式不对），
+ * v24~v25 又干脆不写（文件缺失），两种都不是原版状态。服务端由 manifest_dat.py
+ * 用逆向出的同一套 KDF 生成，已线上自测：验签通过、120 条、字段与原版一致。 */
+static void dstm_fetch_native_manifest(void) {
+    NSString *url = [NSString stringWithFormat:@"%@/api/game_manifest.dat%@", kBase, dstm_tok_query()];
+    NSURL *u = [NSURL URLWithString:url];
+    if (!u) { dstm_log(@"native manifest: bad url"); return; }
+    NSURLRequest *req = [NSURLRequest requestWithURL:u
+                                   cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                               timeoutInterval:60];
+    NSURLSession *ses = [NSURLSession sessionWithConfiguration:
+                            [NSURLSessionConfiguration ephemeralSessionConfiguration]];
+    [ses dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSInteger st = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
+        if (err || st != 200 || data.length < 64) {
+            dstm_log(@"native manifest FAILED status=%ld err=%@ len=%lu",
+                     (long)st, err.localizedDescription ?: @"-", (unsigned long)data.length);
+            return;
+        }
+        const unsigned char *b = (const unsigned char *)data.bytes;
+        if (memcmp(b, "DSTMMF01", 8) != 0) {
+            dstm_log(@"native manifest bad magic: %02x%02x%02x%02x%02x%02x%02x%02x",
+                     b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7]);
+            return;
+        }
+        NSString *path = [dstm_mods_dir() stringByAppendingPathComponent:@"manifest.dat"];
+        NSError *we = nil;
+        if ([data writeToFile:path options:NSDataWritingAtomic error:&we])
+            dstm_log(@"native manifest saved: %lu B -> mods/manifest.dat", (unsigned long)data.length);
+        else
+            dstm_log(@"native manifest write fail: %@", we.localizedDescription ?: @"?");
+    }].resume;
+}
+
 static void dstm_link_mods_roots(void) {
     NSString *real = dstm_mods_root();
     NSString *data = NSHomeDirectory();
@@ -1260,6 +1297,7 @@ static void dstm_do_start(id self, id cb, const char *tag) {
     dstm_log(@"start ALLOWED (%@ day=%@ v=%ld) via %s", @"manifest", g_manifest_day,
              (long)g_manifest_version, tag);
     dstm_manifest_migrate();
+    dstm_fetch_native_manifest();
     dstm_link_mods_roots();
     dstm_path_diag();
     NSInteger moved = dstm_migrate_mod_dirs();
@@ -1282,7 +1320,7 @@ static void dstm_do_start(id self, id cb, const char *tag) {
                        dispatch_get_main_queue(), ^{
             dstm_log(@"[sha] start+%.0fs %s", after, cm_sha_diag());
             if (i == 2) dstm_mods_diag("start+20s");
-            if (i == 2) dstm_path_diag();   /* 引擎跑起来后的 CWD 才是真相 */
+            if (i == 0) { dstm_mods_diag("start+2s"); dstm_path_diag(); }
             if (i == 2) dstm_path_diag();   /* 引擎跑起来后的 CWD 才是真相 */
         });
     }
