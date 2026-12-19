@@ -31,6 +31,7 @@ static IMP g_orig_handle = NULL;
 static IMP g_orig_scheme = NULL;
 static NSInteger g_catalog_count = 0;
 static NSObject *g_log_lock = nil;
+static NSString *g_token = nil;
 
 /* ---------------- 日志：同步写进原生 modmgr.log ---------------- */
 static void dstm_log(NSString *fmt, ...) {
@@ -60,11 +61,11 @@ static void dstm_log(NSString *fmt, ...) {
 }
 
 /* ---------------- 基础工具 ---------------- */
-static void dstm_get(NSString *urlStr, void (^done)(NSData *data, NSError *err)) {
+static void dstm_get(NSString *urlStr, void (^done)(NSInteger status, NSData *data, NSError *err)) {
     NSURL *u = [NSURL URLWithString:urlStr];
     if (!u) {
         NSError *e = [NSError errorWithDomain:@"dstm" code:1 userInfo:@{NSLocalizedDescriptionKey: @"bad url"}];
-        dispatch_async(dispatch_get_main_queue(), ^{ done(nil, e); });
+        dispatch_async(dispatch_get_main_queue(), ^{ done(0, nil, e); });
         return;
     }
     NSURLRequest *req = [NSURLRequest requestWithURL:u
@@ -73,9 +74,18 @@ static void dstm_get(NSString *urlStr, void (^done)(NSData *data, NSError *err))
     NSURLSessionDataTask *t = [[NSURLSession sharedSession]
         dataTaskWithRequest:req
           completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-            dispatch_async(dispatch_get_main_queue(), ^{ done(data, err); });
+            NSInteger status = 200;
+            if ([resp isKindOfClass:[NSHTTPURLResponse class]]) status = [(NSHTTPURLResponse *)resp statusCode];
+            else if (err) status = 0;
+            dispatch_async(dispatch_get_main_queue(), ^{ done(status, data, err); });
           }];
     [t resume];
+}
+
+static NSString *dstm_tok_query(void) {
+    NSString *t = g_token ?: @"";
+    NSString *enc = [t stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]] ?: @"";
+    return [@"?token=" stringByAppendingString:enc];
 }
 
 static void dstm_reply(id self, id cb, NSDictionary *obj) {
@@ -243,26 +253,31 @@ static int dstm_zip_extract(const char *zipPath, const char *destDir) {
 }
 
 /* ---------------- JS 命令处理 ---------------- */
-static void dstm_auth_sync(id self, id cb) {
-    dstm_log(@"cmd auth_sync -> %@/api/game_check", kBase);
-    dstm_get([kBase stringByAppendingString:@"/api/game_check"], ^(NSData *data, NSError *err) {
+static void dstm_auth_sync(id self, id cb, NSDictionary *msg) {
+    id tv = msg[@"token"];
+    NSString *tok = [tv isKindOfClass:[NSString class]] ? tv : @"";
+    g_token = tok.length ? tok : nil;
+    dstm_log(@"cmd auth_sync -> %@/api/game_check (token=%lu chars)", kBase, (unsigned long)tok.length);
+    NSString *url = [[kBase stringByAppendingString:@"/api/game_check"] stringByAppendingString:dstm_tok_query()];
+    dstm_get(url, ^(NSInteger status, NSData *data, NSError *err) {
+        NSDictionary *j = err ? nil : dstm_json(data);
         NSDictionary *out;
         if (err) {
             dstm_log(@"auth_sync network error: %@", err.localizedDescription);
             out = @{@"ok": @NO, @"error": [NSString stringWithFormat:@"云服务器连接失败：%@", err.localizedDescription ?: @"timeout"]};
+        } else if (status == 200 && j && [j[@"ok"] boolValue]) {
+            NSDateFormatter *df = [[NSDateFormatter alloc] init];
+            df.dateFormat = @"yyyy-MM-dd";
+            NSString *day = [df stringFromDate:[NSDate date]];
+            NSString *user = [j[@"user"] isKindOfClass:[NSString class]] ? j[@"user"] : kNick;
+            dstm_log(@"auth_sync PASSED user=%@ pass_date=%@ catalog=%ld", user, day, (long)g_catalog_count);
+            out = @{@"ok": @YES, @"logged": @YES, @"pass_ok": @YES, @"pass_date": day,
+                    @"nick": user, @"catalog_count": @(g_catalog_count)};
         } else {
-            NSDictionary *j = dstm_json(data);
-            if (j && [j[@"ok"] boolValue]) {
-                NSDateFormatter *df = [[NSDateFormatter alloc] init];
-                df.dateFormat = @"yyyy-MM-dd";
-                NSString *day = [df stringFromDate:[NSDate date]];
-                dstm_log(@"auth_sync passed, pass_date=%@ catalog=%ld", day, (long)g_catalog_count);
-                out = @{@"ok": @YES, @"logged": @YES, @"pass_ok": @YES, @"pass_date": day,
-                        @"nick": kNick, @"catalog_count": @(g_catalog_count)};
-            } else {
-                dstm_log(@"auth_sync denied by cloud server");
-                out = @{@"ok": @NO, @"error": @"云服务器验证未通过"};
-            }
+            NSString *em = (j && [j[@"error"] isKindOfClass:[NSString class]]) ? j[@"error"] : nil;
+            if (!em.length) em = (status == 401 || status == 403) ? @"请先登录云账号" : [NSString stringWithFormat:@"云服务器验证失败(%ld)", (long)status];
+            dstm_log(@"auth_sync NEED LOGIN status=%ld err=%@", (long)status, em);
+            out = @{@"ok": @NO, @"need_login": @YES, @"error": em};
         }
         dstm_reply(self, cb, out);
     });
@@ -270,14 +285,16 @@ static void dstm_auth_sync(id self, id cb) {
 
 static void dstm_lib_list(id self, id cb) {
     dstm_log(@"cmd lib_list -> %@/api/game_mods", kBase);
-    dstm_get([kBase stringByAppendingString:@"/api/game_mods"], ^(NSData *data, NSError *err) {
+    NSString *url = [[kBase stringByAppendingString:@"/api/game_mods"] stringByAppendingString:dstm_tok_query()];
+    dstm_get(url, ^(NSInteger status, NSData *data, NSError *err) {
         NSDictionary *j = err ? nil : dstm_json(data);
-        NSArray *mods = (j && [j[@"mods"] isKindOfClass:[NSArray class]]) ? j[@"mods"] : nil;
+        NSArray *mods = (status == 200 && j && [j[@"mods"] isKindOfClass:[NSArray class]]) ? j[@"mods"] : nil;
         if (!mods) {
             NSString *em = err ? err.localizedDescription : @"返回数据异常";
-            dstm_log(@"lib_list failed: %@", em);
-            dstm_reply(self, cb, @{@"items": @[], @"logged": @YES, @"nick": kNick,
-                                   @"missing_remote": @YES, @"error": em ?: @"cloud error"});
+            if (status == 401 || status == 403) em = @"请先登录云账号";
+            dstm_log(@"lib_list failed status=%ld: %@", (long)status, em);
+            dstm_reply(self, cb, @{@"items": @[], @"logged": @(status != 401 && status != 403),
+                                   @"nick": kNick, @"missing_remote": @YES, @"error": em});
             return;
         }
         NSMutableArray *items = [NSMutableArray array];
@@ -297,9 +314,10 @@ static void dstm_lib_list(id self, id cb) {
             }];
         }
         g_catalog_count = (NSInteger)items.count;
+        NSString *nick = [j[@"nick"] isKindOfClass:[NSString class]] ? j[@"nick"] : kNick;
         dstm_log(@"lib_list reply %lu items", (unsigned long)items.count);
         dstm_reply(self, cb, @{@"items": items, @"updated_at": @"", @"logged": @YES,
-                               @"nick": kNick, @"missing_remote": @NO});
+                               @"nick": nick, @"missing_remote": @NO});
     });
 }
 
@@ -334,6 +352,7 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
     NSArray *items = [msg[@"items"] isKindOfClass:[NSArray class]] ? msg[@"items"] : nil;
     if (!items.count) { dstm_reply(self, cb, @{@"error": @"没有可下载的模组"}); return; }
     dstm_log(@"cmd lib_download start items=%lu", (unsigned long)items.count);
+    NSString *tokq = dstm_tok_query();
     NSString *modsRoot = [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/DoNotStarveTogether"]
                           stringByAppendingPathComponent:@"mods"];
     [[NSFileManager defaultManager] createDirectoryAtPath:modsRoot withIntermediateDirectories:YES attributes:nil error:nil];
@@ -349,11 +368,15 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
             NSString *nm = [d[@"n"] isKindOfClass:[NSString class]] ? d[@"n"] : mid;
             if (!mid.length) continue;
             NSString *enc = [mid stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLPathAllowedCharacterSet]];
-            NSString *url = [NSString stringWithFormat:@"%@/api/game_download/%@", kBase, enc];
+            NSString *url = [NSString stringWithFormat:@"%@/api/game_download/%@%@", kBase, enc, tokq];
             NSError *e = nil;
             NSData *data = [NSData dataWithContentsOfURL:[NSURL URLWithString:url] options:0 error:&e];
             if (!data.length || e) {
                 errMsg = [NSString stringWithFormat:@"下载「%@」失败：%@", nm, e.localizedDescription ?: @"无数据"];
+                break;
+            }
+            if (data.length < 4 || memcmp(data.bytes, "PK", 2) != 0) {
+                errMsg = [NSString stringWithFormat:@"下载「%@」失败：未登录或模组不存在", nm];
                 break;
             }
             NSString *tmpZip = [NSTemporaryDirectory() stringByAppendingPathComponent:@"dstm_cloud_mod.zip"];
@@ -392,8 +415,9 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
 
 static void dstm_check_updates(id self, id cb) {
     dstm_log(@"cmd check_updates -> cloud");
-    dstm_get([kBase stringByAppendingString:@"/api/game_mods"], ^(NSData *data, NSError *err) {
-        NSDictionary *j = err ? nil : dstm_json(data);
+    NSString *url = [[kBase stringByAppendingString:@"/api/game_mods"] stringByAppendingString:dstm_tok_query()];
+    dstm_get(url, ^(NSInteger status, NSData *data, NSError *err) {
+        NSDictionary *j = (status == 200 && !err) ? dstm_json(data) : nil;
         NSMutableDictionary *out = [NSMutableDictionary dictionary];
         out[@"updates"] = @[];
         if (j) {
@@ -411,7 +435,7 @@ static void dstm_handle(id self, SEL _cmd, id msg) {
         NSString *cmd = [cmdObj isKindOfClass:[NSString class]] ? cmdObj : nil;
         id cb = m[@"cb"];
         if (cmd.length) {
-            if ([cmd isEqualToString:@"auth_sync"]) { dstm_auth_sync(self, cb); return; }
+            if ([cmd isEqualToString:@"auth_sync"]) { dstm_auth_sync(self, cb, m); return; }
             if ([cmd isEqualToString:@"lib_list"]) { dstm_lib_list(self, cb); return; }
             if ([cmd isEqualToString:@"lib_download"]) { dstm_lib_download(self, cb, m); return; }
             if ([cmd isEqualToString:@"check_updates"]) { dstm_check_updates(self, cb); return; }
