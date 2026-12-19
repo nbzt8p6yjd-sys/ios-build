@@ -54,6 +54,12 @@ static int g_sha_logged_status = -999;
 #define DSTM_HARVEST 0
 static void dstm_log(NSString *fmt, ...);   /* 前向声明，定义见下方 */
 
+static NSString *dstm_mods_root(void);
+static NSString *dstm_dir_name(NSString *n, NSString *mid, NSString *u, NSString *zp);
+static NSArray *dstm_local_mod_dirs(void);
+static int dstm_is_disabled_dir(NSString *dir);
+static void dstm_refresh_modsettings(void);
+
 static void dstm_log_sha(const char *tag) {
     int st = cm_sha_status();
     dstm_log(@"[sha] %s st=%d %s", tag, st, cm_sha_diag());
@@ -458,19 +464,27 @@ static void dstm_lib_list(id self, id cb) {
             return;
         }
         NSMutableArray *items = [NSMutableArray array];
+        NSArray *localDirs = dstm_local_mod_dirs();   /* v22：识别本地已装 */
         for (id mo in mods) {
             if (![mo isKindOfClass:[NSDictionary class]]) continue;
             NSDictionary *m = (NSDictionary *)mo;
             NSString *mid = [m[@"id"] isKindOfClass:[NSString class]] ? m[@"id"] : @"";
             NSString *nm = [m[@"name"] isKindOfClass:[NSString class]] ? m[@"name"] : mid;
             if (!mid.length) continue;
+            NSString *dn = dstm_dir_name(nm, mid, mid, mid);
+            BOOL inst = [localDirs containsObject:dn];
+            BOOL onDisk = inst && !dstm_is_disabled_dir(dn);
             [items addObject:@{
                 @"n": nm, @"u": mid, @"mid": mid, @"p": @"", @"zp": @"", @"src": @"cloud",
                 @"cat": [m[@"cat"] isKindOfClass:[NSString class]] ? m[@"cat"] : @"云端",
                 @"ver": [m[@"ver"] isKindOfClass:[NSString class]] ? m[@"ver"] : @"",
                 @"dver": [m[@"dver"] isKindOfClass:[NSString class]] ? m[@"dver"] : @"",
                 @"desc": [m[@"desc"] isKindOfClass:[NSString class]] ? m[@"desc"] : @"",
-                @"inst": @NO,
+                @"zp": mid,
+                @"inst": @(inst),
+                @"installed": @(inst),
+                @"enabled": @(onDisk),
+                @"dir_name": dn,
             }];
         }
         g_catalog_count = (NSInteger)items.count;
@@ -508,6 +522,158 @@ static void dstm_fix_single_root(NSString *dest) {
     }
 }
 
+/* ---------- v22 安装目录与流式下载辅助 ---------- */
+
+/* 引擎侧证据（v21 vs 原版可用日志同一行）：
+ *   [CHANG:source] 模组目录 ../mods/（外置）：1 个 / 模组: workshop-3710782781
+ * 也就是游戏扫的是 mods/<workshop-工坊号>/modinfo.lua，而 v21 存成了中文目录名，
+ * 所以“能下载的模组进游戏不显示”。这里统一按工坊号命名。 */
+static NSString *dstm_mods_root(void) {
+    return [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/DoNotStarveTogether"]
+            stringByAppendingPathComponent:@"mods"];
+}
+
+/* 从任意标识里提工坊号，形如 workshop-3710782781；提不到返回 nil */
+static NSString *dstm_ws_of(NSString *s) {
+    if (![s isKindOfClass:[NSString class]] || !s.length) return nil;
+    NSMutableString *run = nil;
+    for (NSUInteger i = 0; i <= s.length; i++) {
+        unichar c = (i < s.length) ? [s characterAtIndex:i] : (unichar)0;
+        if (c >= '0' && c <= '9') {
+            if (!run) run = [NSMutableString string];
+            [run appendFormat:@"%C", c];
+        } else {
+            if (run && run.length >= 5) return [@"workshop-" stringByAppendingString:run];
+            run = nil;
+        }
+    }
+    return nil;
+}
+
+static NSString *dstm_sanitize(NSString *s) {
+    NSCharacterSet *bad = [NSCharacterSet characterSetWithCharactersInString:@"/\\:*?\"<>|"];
+    NSMutableString *o = [NSMutableString string];
+    for (NSUInteger i = 0; i < s.length; i++) {
+        unichar c = [s characterAtIndex:i];
+        [o appendString:[bad characterIsMember:c] ? @"_" : [NSString stringWithFormat:@"%C", c]];
+    }
+    return o;
+}
+
+/* 优先级：工坊号 > 服务端真实文件名(zp) > mid > 中文名 */
+static NSString *dstm_dir_name(NSString *n, NSString *mid, NSString *u, NSString *zp) {
+    NSString *arr[4] = { mid, u, zp, n };
+    for (int i = 0; i < 4; i++) {
+        NSString *w = dstm_ws_of(arr[i]);
+        if (w) return w;
+    }
+    NSString *arr2[3] = { zp, mid, n };
+    for (int i = 0; i < 3; i++) {
+        NSString *s = arr2[i];
+        if ([s isKindOfClass:[NSString class]] && s.length)
+            return dstm_sanitize([s hasSuffix:@".zip"] ? [s substringToIndex:s.length - 4] : s);
+    }
+    return @"cloudmod";
+}
+
+/* 阻塞式下载到文件（不走内存）。v21 用 dataWithContentsOfURL 把整个模组读进 RAM，
+ * 云端 133MB 的「丰耘秘境」连续两次失败（一次 51s、一次 5min），而 46KB/1.2MB 秒成，
+ * 典型内存/单请求体积问题。 */
+static int dstm_dl_to_file(NSString *urlStr, NSString *dest, NSString **errstr) {
+    NSURL *u = [NSURL URLWithString:urlStr];
+    if (!u) { if (errstr) *errstr = @"URL 无效"; return 0; }
+    NSURLRequest *req = [NSURLRequest requestWithURL:u
+                                         cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                     timeoutInterval:600.0];
+    NSURLSessionConfiguration *cf = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    cf.timeoutIntervalForRequest = 600.0;
+    cf.timeoutIntervalForResource = 3600.0;
+    NSURLSession *ses = [NSURLSession sessionWithConfiguration:cf];
+    __block int ok = 0;
+    __block NSString *berr = nil;
+    __block NSInteger bstatus = 0;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    NSURLSessionDownloadTask *task = [ses downloadTaskWithRequest:req
+        completionHandler:^(NSURL *location, NSURLResponse *resp, NSError *err) {
+            NSInteger status = 200;
+            if ([resp isKindOfClass:[NSHTTPURLResponse class]]) status = [(NSHTTPURLResponse *)resp statusCode];
+            bstatus = status;
+            if (!err && status == 200 && location) {
+                NSFileManager *fm = [NSFileManager defaultManager];
+                [fm removeItemAtPath:dest error:nil];
+                NSError *cerr = nil;
+                if ([fm copyItemAtURL:location toURL:[NSURL fileURLWithPath:dest] error:&cerr]) {
+                    ok = 1;
+                } else {
+                    berr = cerr.localizedDescription ?: @"写入模组文件失败";
+                }
+            } else if (err) {
+                berr = err.localizedDescription ?: @"网络错误";
+            } else {
+                berr = [NSString stringWithFormat:@"HTTP %ld", (long)status];
+            }
+            dispatch_semaphore_signal(sem);
+        }];
+    [task resume];
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3600 * NSEC_PER_SEC))) != 0) {
+        [task cancel];
+        ok = 0;
+        berr = @"下载超时";
+    }
+    [ses finishTasksAndInvalidate];
+    if (!ok && errstr) {
+        if (bstatus == 404) *errstr = @"云端没有这个模组的文件";
+        else if (bstatus == 401 || bstatus == 403) *errstr = @"云账号校验失败，请重新登录";
+        else *errstr = berr ?: @"下载失败";
+    }
+    return ok;
+}
+
+/* 下载完成后刷新 modsettings.lua，否则游房不会主动加载新装模组。
+ * 格式按 DST 原生：return { enabled_mods={ ["workshop-x"]=true, }, disabled_reason={}, } */
+static void dstm_refresh_modsettings(void) {
+    NSString *root = dstm_mods_root();
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray *all = [fm contentsOfDirectoryAtPath:root error:nil];
+    NSMutableArray *names = [NSMutableArray array];
+    for (NSString *d in all) {
+        if ([d hasPrefix:@"."]) continue;
+        if ([d hasSuffix:@".disabled"] || [d hasSuffix:@".off"]) continue;
+        if ([fm fileExistsAtPath:[root stringByAppendingPathComponent:d]]) [names addObject:d];
+    }
+    NSMutableString *body = [NSMutableString stringWithString:@"return {\n\tenabled_mods={\n"];
+    for (NSString *nm in names) [body appendFormat:@"\t\t[\"%@\"]=true,\n", nm];
+    [body appendString:@"\t},\n\tdisabled_reason={},\n}\n"];
+    NSString *path = [root stringByAppendingPathComponent:@"modsettings.lua"];
+    NSError *e = nil;
+    if (![body writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&e])
+        dstm_log(@"modsettings 写入失败: %@", e.localizedDescription);
+    else
+        dstm_log(@"modsettings 已刷新，启用 %lu 个模组", (unsigned long)names.count);
+}
+
+/* 本地已装目录（含 .disabled/.off 形式，去掉后缀） */
+static NSArray *dstm_local_mod_dirs(void) {
+    NSString *root = dstm_mods_root();
+    NSArray *all = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:root error:nil];
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSString *d in all) {
+        NSString *c = d;
+        if ([c hasSuffix:@".disabled"]) c = [c substringToIndex:c.length - 9];
+        else if ([c hasSuffix:@".off"]) c = [c substringToIndex:c.length - 4];
+        if (c.length && ![c hasPrefix:@"."] && ![out containsObject:c]) [out addObject:c];
+    }
+    return out;
+}
+
+static int dstm_is_disabled_dir(NSString *dir) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *root = dstm_mods_root();
+    if ([fm fileExistsAtPath:[root stringByAppendingPathComponent:dir]]) return 0;
+    return ([fm fileExistsAtPath:[root stringByAppendingPathComponent:[dir stringByAppendingString:@".disabled"]]] ||
+            [fm fileExistsAtPath:[root stringByAppendingPathComponent:[dir stringByAppendingString:@".off"]]]) ? 1 : 0;
+}
+
 static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
     NSArray *items = [msg[@"items"] isKindOfClass:[NSArray class]] ? msg[@"items"] : nil;
     if (!items.count) { dstm_reply(self, cb, @{@"error": @"没有可下载的模组"}); return; }
@@ -522,9 +688,10 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSMutableArray *okNames = [NSMutableArray array];
-        NSString *errMsg = nil;
+        NSMutableArray *badNames = [NSMutableArray array];
         NSUInteger idx = 0;
         NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *tmpZip = [NSTemporaryDirectory() stringByAppendingPathComponent:@"dstm_cloud_mod.zip"];
         for (id it in items) {
             if (g_cancel_download) {
                 dstm_log(@"lib_download cancelled by user");
@@ -532,62 +699,88 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
             }
             if (![it isKindOfClass:[NSDictionary class]]) continue;
             NSDictionary *d = (NSDictionary *)it;
-            NSString *mid = [d[@"u"] isKindOfClass:[NSString class]] ? d[@"u"] : ([d[@"mid"] isKindOfClass:[NSString class]] ? d[@"mid"] : @"");
-            NSString *nm = [d[@"n"] isKindOfClass:[NSString class]] ? d[@"n"] : mid;
-            if (!mid.length) continue;
+            NSString *zs = [d[@"zp"] isKindOfClass:[NSString class]] ? d[@"zp"] : @"";
+            NSString *um = [d[@"u"] isKindOfClass:[NSString class]] ? d[@"u"] : @"";
+            NSString *md = [d[@"mid"] isKindOfClass:[NSString class]] ? d[@"mid"] : @"";
+            NSString *nm = [d[@"n"] isKindOfClass:[NSString class]] ? d[@"n"] : (zs.length ? zs : md);
+            /* v22：下载标识依次试 zp(服务端真实文件 stem) > mid > u > n。
+             * v21 只用 u，而清单条目的 u 是夸克 12 位 uid，必然 404。 */
+            NSString *cands[4] = { zs, md, um, nm };
+            NSString *dirName = dstm_dir_name(nm, md, um, zs);
+            NSString *dest = [modsRoot stringByAppendingPathComponent:dirName];
             idx++;
             double frac = total ? ((double)(idx - 1) / (double)total + 0.02) : 0.02;
             if (frac > 0.98) frac = 0.98;
             dstm_js_event(self, @"progress", @{@"frac": @(frac),
                 @"msg": [NSString stringWithFormat:@"正在下载「%@」(%lu/%lu)", nm, (unsigned long)idx, (unsigned long)total]});
-            NSString *enc = [mid stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLPathAllowedCharacterSet]];
-            NSString *url = [NSString stringWithFormat:@"%@/api/game_download/%@%@", kBase, enc, tokq];
-            NSError *e = nil;
-            NSData *data = [NSData dataWithContentsOfURL:[NSURL URLWithString:url] options:0 error:&e];
-            if (!data.length || e) {
-                errMsg = [NSString stringWithFormat:@"下载「%@」失败：%@", nm, e.localizedDescription ?: @"无数据"];
-                break;
-            }
-            if (data.length < 4 || memcmp(data.bytes, "PK", 2) != 0) {
-                errMsg = [NSString stringWithFormat:@"下载「%@」失败：未登录或模组不存在", nm];
-                break;
-            }
-            NSString *tmpZip = [NSTemporaryDirectory() stringByAppendingPathComponent:@"dstm_cloud_mod.zip"];
-            [fm removeItemAtPath:tmpZip error:nil];
-            if (![data writeToFile:tmpZip atomically:YES]) { errMsg = @"写入临时文件失败"; break; }
 
-            NSString *dirName = [nm stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
-            dirName = [dirName stringByReplacingOccurrencesOfString:@":" withString:@"_"];
-            if (!dirName.length) dirName = @"cloudmod";
-            NSString *dest = [modsRoot stringByAppendingPathComponent:dirName];
+            NSString *dlerr = nil;
+            NSString *usedId = nil;
+            int got = 0;
+            for (int ci = 0; ci < 4 && !got; ci++) {
+                NSString *idv = cands[ci];
+                if (![idv isKindOfClass:[NSString class]] || !idv.length) continue;
+                int dup = 0;
+                for (int pj = 0; pj < ci; pj++)
+                    if ([idv isEqualToString:cands[pj]]) { dup = 1; break; }
+                if (dup) continue;
+                NSString *enc = [idv stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLPathAllowedCharacterSet]];
+                NSString *url = [NSString stringWithFormat:@"%@/api/game_download/%@%@", kBase, enc, tokq];
+                [fm removeItemAtPath:tmpZip error:nil];
+                if (!dstm_dl_to_file(url, tmpZip, &dlerr)) continue;
+                unsigned char sig[2] = { 0, 0 };
+                FILE *pf = fopen([tmpZip fileSystemRepresentation], "rb");
+                if (pf) { if (fread(sig, 1, 2, pf) != 2) { sig[0] = sig[1] = 0; } fclose(pf); }
+                if (sig[0] == 'P' && sig[1] == 'K') { got = 1; usedId = idv; }
+                else dlerr = @"返回的不是 zip（模组不存在或未登录）";
+            }
+            if (!got) {
+                /* 单个失败不再中断整批：v21 是一个失败 break，后面全没下 */
+                [badNames addObject:[NSString stringWithFormat:@"下载「%@」失败：%@", nm, dlerr ?: @"未知错误"]];
+                dstm_log(@"lib_download SKIP %@: %@", nm, dlerr ?: @"?");
+                [fm removeItemAtPath:tmpZip error:nil];
+                continue;
+            }
+            long long zsize = 0;
+            NSDictionary *fi = [fm attributesOfItemAtPath:tmpZip error:nil];
+            if (fi) zsize = [fi fileSize];
+            int wasDisabled = dstm_is_disabled_dir(dirName);
             for (NSString *suf in @[@"", @".disabled", @".off"]) {
                 [fm removeItemAtPath:[dest stringByAppendingString:suf] error:nil];
             }
             int rc = dstm_zip_extract([tmpZip fileSystemRepresentation], [dest fileSystemRepresentation]);
             [fm removeItemAtPath:tmpZip error:nil];
-            dstm_log(@"lib_download %@ rc=%d (%lu bytes)", nm, rc, (unsigned long)data.length);
+            dstm_log(@"lib_download %@ -> %@ rc=%d (%lld bytes)", nm, dirName, rc, zsize);
             if (rc <= 0) {
                 [fm removeItemAtPath:dest error:nil];
-                errMsg = [NSString stringWithFormat:@"解压「%@」失败(rc=%d)", nm, rc];
-                break;
+                [badNames addObject:[NSString stringWithFormat:@"解压「%@」失败(rc=%d)", nm, rc]];
+                continue;
             }
             dstm_fix_single_root(dest);
+            if (wasDisabled) {
+                /* 覆盖更新保留原来的禁用状态 */
+                [fm moveItemAtPath:dest toPath:[dest stringByAppendingString:@".disabled"] error:nil];
+            }
             [okNames addObject:nm];
             double doneFrac = total ? ((double)idx / (double)total) : 1.0;
             if (doneFrac > 0.98) doneFrac = 0.98;
             dstm_js_event(self, @"progress", @{@"frac": @(doneFrac),
                 @"msg": [NSString stringWithFormat:@"已安装「%@」", nm]});
         }
+        [fm removeItemAtPath:tmpZip error:nil];
+        if (okNames.count) dstm_refresh_modsettings();
+
         NSMutableArray *results = [NSMutableArray array];
         for (NSString *nm in okNames) {
             [results addObject:@{@"ok": @YES, @"title": nm, @"msg": @"已安装"}];
         }
-        NSArray *errors = errMsg ? @[errMsg] : @[];
+        NSArray *errors = [badNames copy];
         dstm_js_event(self, @"import_end", @{@"results": results, @"errors": errors});
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (errMsg) {
-                dstm_log(@"lib_download failed: %@", errMsg);
-                dstm_reply(self, cb, @{@"error": errMsg});
+            if (!okNames.count && errors.count) {
+                NSString *joined = [errors componentsJoinedByString:@"\n"];
+                dstm_log(@"lib_download failed: %@", joined);
+                dstm_reply(self, cb, @{@"error": joined, @"errors": errors});
             } else {
                 dstm_log(@"lib_download done: %@", okNames);
                 dstm_reply(self, cb, @{@"ok": @YES, @"installed": okNames,
@@ -678,6 +871,140 @@ static void dstm_seed_v5_session(uintptr_t base) {
     dstm_log(@"v5 session seeded: obj=%p hasKey=%d", *pObj, (int)*pHasKey);
 }
 
+/* ---------- v22：控制房（五穿服）MOD 对齐 ----------
+ * 原生命令 controlled_room_mods 依赖夸克 controlled_rooms / mods_spec 云端清单，
+ * 去夸克后一律回 status=unavailable，UI 就显示"云端未收录"。这里改为：
+ * 解析房间 mods_spec 里的工坊号 -> 比对本地 mods 目录 + 我们的云端目录。
+ */
+static NSDictionary *dstm_fetch_dict(NSString *urlStr, NSInteger *statusOut) {
+    NSURL *u = [NSURL URLWithString:urlStr];
+    if (!u) return nil;
+    NSURLRequest *req = [NSURLRequest requestWithURL:u
+                                         cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                     timeoutInterval:20.0];
+    __block NSDictionary *out = nil;
+    __block NSInteger st = 0;
+    __block BOOL timed = NO;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block NSURLSessionDataTask *task = nil;
+    task = [[NSURLSession sharedSession] dataTaskWithRequest:req
+        completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+            st = [resp isKindOfClass:[NSHTTPURLResponse class]] ? [(NSHTTPURLResponse *)resp statusCode] : 0;
+            if (!err && data.length) {
+                id j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                if ([j isKindOfClass:[NSDictionary class]]) out = j;
+            }
+            dispatch_semaphore_signal(sem);
+        }];
+    [task resume];
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30 * NSEC_PER_SEC))) != 0) {
+        timed = YES;
+        [task cancel];
+    }
+    if (timed) return nil;
+    if (statusOut) *statusOut = st;
+    return out;
+}
+
+static void dstm_controlled_room_mods(id self, id cb, NSDictionary *m) {
+    NSString *spec = [m[@"mods"] isKindOfClass:[NSString class]] ? m[@"mods"] : @"";
+    dstm_log(@"cmd controlled_room_mods spec=%.140@", spec);
+    if (!spec.length) { dstm_reply(self, cb, @{@"ok": @YES, @"items": @[]}); return; }
+
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSInteger st = 0;
+        NSString *url = [NSString stringWithFormat:@"%@/api/game_mods%@", kBase, dstm_tok_query()];
+        NSDictionary *j = dstm_fetch_dict(url, &st);
+        NSArray *mods = [j[@"mods"] isKindOfClass:[NSArray class]] ? j[@"mods"] : nil;
+
+        NSCharacterSet *sep = [NSCharacterSet characterSetWithCharactersInString:@";,\n\r \t"];
+        NSMutableArray *ids = [NSMutableArray array];
+        for (NSString *raw in [spec componentsSeparatedByCharactersInSet:sep]) {
+            NSString *w = dstm_ws_of(raw);
+            if (w && ![ids containsObject:w]) [ids addObject:w];
+        }
+        NSArray *localDirs = dstm_local_mod_dirs();
+        NSMutableArray *outItems = [NSMutableArray array];
+        NSInteger resolved = 0;
+        for (NSString *ws in ids) {
+            NSString *hitName = nil, *hitVer = nil, *hitStem = nil, *hitSize = nil;
+            for (id mo in mods) {
+                if (![mo isKindOfClass:[NSDictionary class]]) continue;
+                NSString *mn = [mo[@"name"] isKindOfClass:[NSString class]] ? mo[@"name"] : @"";
+                NSString *mi = [mo[@"id"] isKindOfClass:[NSString class]] ? mo[@"id"] : @"";
+                NSString *mu = [mo[@"u"] isKindOfClass:[NSString class]] ? mo[@"u"] : @"";
+                if (!mi.length) continue;
+                if (![dstm_dir_name(mn, mi, mu, mi) isEqualToString:ws]) continue;
+                hitName = mn.length ? mn : ws;
+                hitStem = mi;
+                hitVer = [mo[@"ver"] isKindOfClass:[NSString class]] ? mo[@"ver"] : @"";
+                hitSize = [mo[@"size"] description];
+                break;
+            }
+            NSMutableDictionary *row = [NSMutableDictionary dictionary];
+            row[@"mid"] = ws;
+            row[@"id"] = ws;
+            row[@"title"] = hitName ?: ws;
+            row[@"dir_name"] = ws;
+            row[@"req_dir"] = ws;
+            if (hitVer.length) row[@"ver"] = hitVer;
+            if (hitName) resolved++;
+            if ([localDirs containsObject:ws]) {
+                row[@"status"] = dstm_is_disabled_dir(ws) ? @"disabled" : @"ready";
+                row[@"installed"] = @YES;
+            } else if (hitStem) {
+                row[@"status"] = @"quark";   /* UI 里等价于"云端可下"，走 lib_download */
+                row[@"item"] = @{ @"n": hitName, @"mid": ws, @"u": hitStem,
+                                  @"zp": hitStem, @"p": @"", @"src": @"cloud" };
+            } else {
+                row[@"status"] = @"unavailable";
+            }
+            [outItems addObject:row];
+        }
+        dstm_log(@"controlled_room_mods -> ids=%lu resolved=%lu catalog=%ld",
+                 (unsigned long)ids.count, (unsigned long)resolved, (long)(mods ? mods.count : -1));
+        dispatch_async(dispatch_get_main_queue(), ^{
+            dstm_reply(self, cb, @{@"ok": @YES, @"items": outItems, @"profile": @0,
+                                   @"catalog_count": @(mods ? (int)mods.count : 0)});
+        });
+    });
+}
+
+/* 一键补齐里的"已下载未启用"：把 .disabled/.off 目录改回来 */
+static void dstm_enable_mods_batch(id self, id cb, NSDictionary *m) {
+    NSArray *dirs = [m[@"dirs"] isKindOfClass:[NSArray class]] ? m[@"dirs"] : nil;
+    NSMutableArray *errs = [NSMutableArray array];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *root = dstm_mods_root();
+    NSInteger turned = 0;
+    if (dirs.count) {
+        for (id o in dirs) {
+            if (![o isKindOfClass:[NSString class]] || ![(NSString *)o length]) continue;
+            NSString *w = dstm_ws_of((NSString *)o);
+            NSString *dn = [o hasPrefix:@"workshop-"] ? o : (w ?: o);
+            NSString *full = [root stringByAppendingPathComponent:dn];
+            NSString *dis = [full stringByAppendingString:@".disabled"];
+            NSString *off = [full stringByAppendingString:@".off"];
+            NSError *e = nil;
+            if ([fm fileExistsAtPath:dis]) {
+                [fm removeItemAtPath:full error:nil];
+                if ([fm moveItemAtPath:dis toPath:full error:&e]) turned++;
+                else [errs addObject:[NSString stringWithFormat:@"启用「%@」失败：%@", dn, e.localizedDescription ?: @"?"]];
+            } else if ([fm fileExistsAtPath:off]) {
+                [fm removeItemAtPath:full error:nil];
+                if ([fm moveItemAtPath:off toPath:full error:&e]) turned++;
+                else [errs addObject:[NSString stringWithFormat:@"启用「%@」失败：%@", dn, e.localizedDescription ?: @"?"]];
+            } else if (![fm fileExistsAtPath:full]) {
+                [errs addObject:[NSString stringWithFormat:@"未找到模组目录「%@」", dn]];
+            }
+        }
+        if (turned) dstm_refresh_modsettings();
+    }
+    dstm_log(@"enable_mods_batch in=%lu enabled=%ld errs=%lu",
+             (unsigned long)(dirs ? dirs.count : 0), (long)turned, (unsigned long)errs.count);
+    dstm_reply(self, cb, @{@"ok": @(errs.count == 0), @"errors": errs, @"enabled": @(turned)});
+}
+
 static void dstm_handle(id self, SEL _cmd, id msg) {
     if ([msg isKindOfClass:[NSDictionary class]]) {
         NSDictionary *m = (NSDictionary *)msg;
@@ -689,6 +1016,8 @@ static void dstm_handle(id self, SEL _cmd, id msg) {
             if ([cmd isEqualToString:@"lib_list"]) { dstm_lib_list(self, cb); return; }
             if ([cmd isEqualToString:@"lib_download"]) { dstm_lib_download(self, cb, m); return; }
             if ([cmd isEqualToString:@"check_updates"]) { dstm_check_updates(self, cb); return; }
+            if ([cmd isEqualToString:@"controlled_room_mods"]) { dstm_controlled_room_mods(self, cb, m); return; }
+            if ([cmd isEqualToString:@"enable_mods_batch"]) { dstm_enable_mods_batch(self, cb, m); return; }
             if ([cmd isEqualToString:@"cancel"]) {
                 g_cancel_download = 1;
                 dstm_log(@"cmd cancel -> stop cloud download after current mod");
