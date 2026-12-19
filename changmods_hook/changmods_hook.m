@@ -18,6 +18,8 @@
 #import <objc/message.h>
 #import <WebKit/WebKit.h>
 #import <zlib.h>
+#import <CommonCrypto/CommonCrypto.h>
+#import <CommonCrypto/CommonHMAC.h>
 #import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
@@ -743,9 +745,11 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSMutableArray *okNames = [NSMutableArray array];
         NSMutableArray *badNames = [NSMutableArray array];
+        NSMutableArray *stagedList = nil;   /* v33 投进 .modmgr 的 .dat */
         NSUInteger idx = 0;
         NSFileManager *fm = [NSFileManager defaultManager];
         NSString *tmpZip = [NSTemporaryDirectory() stringByAppendingPathComponent:@"dstm_cloud_mod.zip"];
+        NSString *stageDir = dstm_stage_dir();
         for (id it in items) {
             if (g_cancel_download) {
                 dstm_log(@"lib_download cancelled by user");
@@ -785,8 +789,10 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
                 unsigned char sig[2] = { 0, 0 };
                 FILE *pf = fopen([tmpZip fileSystemRepresentation], "rb");
                 if (pf) { if (fread(sig, 1, 2, pf) != 2) { sig[0] = sig[1] = 0; } fclose(pf); }
-                if (sig[0] == 'P' && sig[1] == 'K') { got = 1; usedId = idv; }
-                else dlerr = @"返回的不是 zip（模组不存在或未登录）";
+                /* v33：服务端下发的是原版 DSTMMOD1 容器(.dat)，不是 zip。
+                 * 只解第一个 AES 块验 magic，错误页/截断文件会被挡下。 */
+                if (dstm_dat_magic_ok(tmpZip)) { got = 1; usedId = idv; }
+                else dlerr = @"返回的不是 DSTMMOD1 模组包（未登录或文件缺失）";
             }
             if (!got) {
                 /* 单个失败不再中断整批：v21 是一个失败 break，后面全没下 */
@@ -795,27 +801,27 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
                 [fm removeItemAtPath:tmpZip error:nil];
                 continue;
             }
-            long long zsize = 0;
+            /* v33：不再自己解压。按原版做法把 .dat 投进 .modmgr/，交给原生导入器：
+             * 原版日志为 import begin …/.modmgr → import workshop-x ok=1 已导入
+             * → import done ws-…-45格物品栏.dat installed=1 → mod_adapt import。
+             * 我们 v13~v32 一直在自己 unzip，导致 .modmgr/library.json、mod_adapt、
+             * ktex、引擎注册这条原生链从未真正跑起来。 */
             NSDictionary *fi = [fm attributesOfItemAtPath:tmpZip error:nil];
-            if (fi) zsize = [fi fileSize];
-            int wasDisabled = dstm_is_disabled_dir(dirName);
-            for (NSString *suf in @[@"", @".disabled", @".off"]) {
-                [fm removeItemAtPath:[dest stringByAppendingString:suf] error:nil];
-            }
-            int rc = dstm_zip_extract([tmpZip fileSystemRepresentation], [dest fileSystemRepresentation]);
-            [fm removeItemAtPath:tmpZip error:nil];
-            dstm_log(@"lib_download %@ -> %@ rc=%d (%lld bytes)", nm, dirName, rc, zsize);
-            if (rc <= 0) {
-                [fm removeItemAtPath:dest error:nil];
-                [badNames addObject:[NSString stringWithFormat:@"解压「%@」失败(rc=%d)", nm, rc]];
+            long long dsize = fi ? [fi fileSize] : 0;
+            NSString *stem = (zs.length ? zs : usedId);
+            NSString *stage = [stageDir stringByAppendingPathComponent:
+                              [stem stringByAppendingString:@".dat"]];
+            [fm removeItemAtPath:stage error:nil];
+            NSError *me = nil;
+            if (![fm moveItemAtPath:tmpZip toPath:stage error:&me]) {
+                [badNames addObject:[NSString stringWithFormat:@"投递「%@」失败：%@", nm,
+                                     me.localizedDescription ?: @"-"]];
+                dstm_log(@"lib_download stage FAIL %@: %@", nm, me.localizedDescription ?: @"-");
                 continue;
             }
-            dstm_write_marker(dest, (usedId.length ? usedId : md), nm);
-            dstm_fix_single_root(dest);
-            if (wasDisabled) {
-                /* 覆盖更新保留原来的禁用状态 */
-                [fm moveItemAtPath:dest toPath:[dest stringByAppendingString:@".disabled"] error:nil];
-            }
+            if (!stagedList) stagedList = [NSMutableArray array];
+            [stagedList addObject:stage];
+            dstm_log(@"lib_download %@ -> .modmgr/%@.dat (%lld bytes)", nm, stem, dsize);
             [okNames addObject:nm];
             double doneFrac = total ? ((double)idx / (double)total) : 1.0;
             if (doneFrac > 0.98) doneFrac = 0.98;
@@ -837,10 +843,22 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
                 dstm_log(@"lib_download failed: %@", joined);
                 dstm_reply(self, cb, @{@"error": joined, @"errors": errors});
             } else {
-                dstm_log(@"lib_download done: %@", okNames);
+                dstm_log(@"lib_download done: %@ 已投递 %lu 个 .dat 到 .modmgr",
+                         okNames, (unsigned long)stagedList.count);
                 dstm_fetch_native_manifest();
                 dstm_reply(self, cb, @{@"ok": @YES, @"installed": okNames,
+                                       @"staged": stagedList ?: @[],
                                        @"cancelled": @(g_cancel_download != 0)});
+                /* v33：交回原生导入器完成安装（原版行为）。
+                 * 原生 import 会解 .dat、建 mods/workshop-x/、写 .modmgr/library.json，
+                 * 并触发 mod_adapt / ktex —— 这条链我们此前从未真正跑起来。 */
+                if (stagedList.count && g_orig_handle) {
+                    NSMutableDictionary *m2 = [NSMutableDictionary dictionary];
+                    m2[@"cmd"] = @"import";
+                    ((void (*)(id, SEL, id))g_orig_handle)(self, sel_registerName("handle:"), m2);
+                    dstm_log(@"lib_download 已转交原生 import（%lu 个 .dat）",
+                             (unsigned long)stagedList.count);
+                }
             }
         });
     });
@@ -1313,6 +1331,47 @@ static void dstm_fetch_native_manifest(void) {
         else
             dstm_log(@"native manifest write fail: %@", we.localizedDescription ?: @"?");
     }].resume;
+}
+
+
+/* ---------- v33：原生 DSTMMOD1 (.dat) 支持 ----------
+ * 依据：原版容器实测结构 [B1 16][B2 16][AES-256-CBC(DSTMMOD1 + u32 + zip + 尾部)][HMAC 32]，
+ * kdf64 = libmodmgr 镜像两段异或，derived = HMAC(kdf,"dstm-modpack-v2.1"),
+ * mac1 = HMAC(derived,"dstm2026"), encKey = SHA256(mac1||B1||"enc"), IV = B2。
+ * 只解第一个 AES 块来验 magic，成本恒定，能挡住错误页/截断文件。 */
+static const unsigned char kDstmKdf[64] = {
+    0x35,0x39,0x61,0x31,0x31,0x66,0x37,0x63, 0x35,0x33,0x33,0x39,0x61,0x33,0x30,0x62,
+    0x31,0x66,0x66,0x63,0x34,0x35,0x61,0x34, 0x30,0x31,0x37,0x63,0x30,0x37,0x38,0x30,
+    0x62,0x30,0x30,0x62,0x65,0x62,0x62,0x65, 0x32,0x36,0x63,0x36,0x64,0x61,0x36,0x31,
+    0x66,0x33,0x39,0x38,0x39,0x66,0x38,0x61, 0x38,0x64,0x33,0x63,0x65,0x36,0x38,0x31,0x62
+};
+
+/* 返回 1 = 是合法 DSTMMOD1 容器；0 = 不是（错误页/zip/截断） */
+static int dstm_dat_magic_ok(NSString *path) {
+    FILE *f = fopen([path fileSystemRepresentation], "rb");
+    if (!f) return 0;
+    unsigned char hdr[48];
+    if (fread(hdr, 1, 48, f) != 48) { fclose(f); return 0; }
+    fclose(f);
+    unsigned char derived[32], mac1[32], ek[32], iv[16], out[16];
+    CCHmac(kCCHmacAlgSHA256, kDstmKdf, sizeof kDstmKdf, "dstm-modpack-v2.1", 17, derived);
+    CCHmac(kCCHmacAlgSHA256, derived, 32, "dstm2026", 8, mac1);
+    unsigned char cat[64];
+    memcpy(cat, mac1, 32); memcpy(cat + 32, hdr, 16);
+    CC_SHA256(cat, 48, ek);
+    memcpy(iv, hdr + 16, 16);
+    size_t moved = 0;
+    CCCryptorStatus cs = CCCrypt(kCCDecrypt, kCCAlgorithmAES, 0, ek, 32, iv,
+                                 hdr + 32, 16, out, 16, &moved);
+    return (cs == kCCSuccess && memcmp(out, "DSTMMOD1", 8) == 0);
+}
+
+/* 原版导入器的取件目录：libmodmgr 在这里找 *.dat */
+static NSString *dstm_stage_dir(void) {
+    NSString *d = [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/DoNotStarveTogether"]
+                   stringByAppendingPathComponent:@".modmgr"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil];
+    return d;
 }
 
 static void dstm_link_mods_roots(void) {
