@@ -51,7 +51,7 @@ static int g_sha_logged_status = -999;
  * 0xB5E2A0；我们只保留 _CC_SHA256 数据槽补丁（磁盘 NOP 后必须纠正 __text 哈希）
  * 加一个定时快照，把 p32 / kmflg / vz / name 打出来。
  * 拿到真 sk 后，v21 把这里改回 0 并把真 sk 交给云端 / dstm_seed_v5_session。 */
-#define DSTM_HARVEST 1
+#define DSTM_HARVEST 0
 static void dstm_log(NSString *fmt, ...);   /* 前向声明，定义见下方 */
 
 static void dstm_log_sha(const char *tag) {
@@ -659,8 +659,20 @@ static void dstm_seed_v5_session(uintptr_t base) {
         dstm_log(@"v5 session already present (obj=%p)", *pObj);
         return;
     }
-    uint8_t key[32];
-    for (int i = 0; i < 32; i++) key[i] = (uint8_t)(0x5A ^ (i * 37 + 11));
+    /* v21：不再是编造的占位 key。
+     * 这 32 字节 = 原版 夸克 daily_pass 流程真正下发的 session sk，
+     * 于 2026-12-19 19:49:23 由 v20 收割版从 0xB5E2A0 读出：
+     *   issued daily_pass date=2026-12-19 srv_ts=1797680962 sk=1
+     *   p32=34a7de1c09421acded2f92e1f351d67c8d99ea8080f950b46ce36c39f10e8b3d
+     * 它经 0x93830 存进 0xB5E2A0，再由门禁 0x39198 的 sub_e64d4 拷到 0xB7DDE4，
+     * 成为 0xeabe0 那面 128B 表的 table[+0x60]，直接影响分片文件名。
+     * TODO（v22）：改成从云端清单/配置下发，不要硬编码，便于轮换。 */
+    static const uint8_t key[32] = {
+        0x34,0xa7,0xde,0x1c,0x09,0x42,0x1a,0xcd,
+        0xed,0x2f,0x92,0xe1,0xf3,0x51,0xd6,0x7c,
+        0x8d,0x99,0xea,0x80,0x80,0xf9,0x50,0xb4,
+        0x6c,0xe3,0x6c,0x39,0xf1,0x0e,0x8b,0x3d
+    };
     typedef void (*seed_fn)(void *);
     ((seed_fn)(base + 0x93830))((void *)key);
     dstm_log(@"v5 session seeded: obj=%p hasKey=%d", *pObj, (int)*pHasKey);
