@@ -35,6 +35,7 @@ static NSString *const kNick = @"云用户";
 static IMP g_orig_handle = NULL;
 static IMP g_orig_scheme = NULL;
 static NSInteger g_catalog_count = 0;
+static volatile int g_cancel_download = 0;
 static NSObject *g_log_lock = nil;
 static NSString *g_token = nil;
 
@@ -490,6 +491,7 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
     NSArray *items = [msg[@"items"] isKindOfClass:[NSArray class]] ? msg[@"items"] : nil;
     if (!items.count) { dstm_reply(self, cb, @{@"error": @"没有可下载的模组"}); return; }
     dstm_log(@"cmd lib_download start items=%lu", (unsigned long)items.count);
+    g_cancel_download = 0;
     NSUInteger total = items.count;
     dstm_js_event(self, @"import_begin", @{@"title": [NSString stringWithFormat:@"正在从云端下载并安装 %lu 个模组", (unsigned long)total]});
     NSString *tokq = dstm_tok_query();
@@ -503,6 +505,10 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
         NSUInteger idx = 0;
         NSFileManager *fm = [NSFileManager defaultManager];
         for (id it in items) {
+            if (g_cancel_download) {
+                dstm_log(@"lib_download cancelled by user");
+                break;
+            }
             if (![it isKindOfClass:[NSDictionary class]]) continue;
             NSDictionary *d = (NSDictionary *)it;
             NSString *mid = [d[@"u"] isKindOfClass:[NSString class]] ? d[@"u"] : ([d[@"mid"] isKindOfClass:[NSString class]] ? d[@"mid"] : @"");
@@ -563,7 +569,8 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
                 dstm_reply(self, cb, @{@"error": errMsg});
             } else {
                 dstm_log(@"lib_download done: %@", okNames);
-                dstm_reply(self, cb, @{@"ok": @YES, @"installed": okNames});
+                dstm_reply(self, cb, @{@"ok": @YES, @"installed": okNames,
+                                       @"cancelled": @(g_cancel_download != 0)});
             }
         });
     });
@@ -649,6 +656,12 @@ static void dstm_handle(id self, SEL _cmd, id msg) {
             if ([cmd isEqualToString:@"lib_list"]) { dstm_lib_list(self, cb); return; }
             if ([cmd isEqualToString:@"lib_download"]) { dstm_lib_download(self, cb, m); return; }
             if ([cmd isEqualToString:@"check_updates"]) { dstm_check_updates(self, cb); return; }
+            if ([cmd isEqualToString:@"cancel"]) {
+                g_cancel_download = 1;
+                dstm_log(@"cmd cancel -> stop cloud download after current mod");
+                dstm_reply(self, cb, @{@"ok": @YES});
+                return;
+            }
             if ([cmd isEqualToString:@"start"]) {
                 /* 真实每日同步门禁：本地必须有服务器今日下发且签名匹配的清单才放行启动 */
                 NSString *reason = nil;
