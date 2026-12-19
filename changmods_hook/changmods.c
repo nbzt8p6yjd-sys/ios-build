@@ -17,6 +17,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <mach-o/dyld.h>
 
 /* ---- 常量(地址来自 __TEXT,__cstring) */
 #define CM_ENV_HOME        "HOME"                                       /* 0x5180 */
@@ -135,6 +136,68 @@ static int list_ok(const char *name)
  * 条件：标记前必须是串首或 '/'；标记后必须是 '/' 或串尾；剩余部分不得含 ".."。
  * 返回 1 表示 out 写入成功；*pflag(若非空)同步置 1。
  */
+/* ---------- v29：链式转发给 libmodmgr 自己的 hook 实体 ----------
+ * libmodmgr 的 __DATA,__interpose 实测有 5 条（镜像偏移）：
+ *   open 0xE668C / fopen 0xE6764 / stat 0xE6954 / lstat 0xE6968 / access 0xE697C
+ * 虚拟 scripts.zip 就挂在 fopen/stat/open 上。历史上我们直接调 libc 的 open/fopen
+ * 透传，会把 libmodmgr 整条跳过去 → “Mounting … scripts.zip skipped.”。
+ * 所以未命中 ../mods 时必须交回 libmodmgr，而不是 libc。它内部用
+ * dlopen(libSystem)+dlsym 拿真 libc，不会回调我们，不会递归。 */
+#define MM_OPEN 0
+#define MM_FOPEN 1
+#define MM_STAT 2
+#define MM_LSTAT 3
+#define MM_ACCESS 4
+static unsigned long g_mm[5];
+static int g_mm_ready;
+
+static void mm_chain_init(void)
+{
+    uint32_t n, i;
+    if (g_mm_ready) return;
+    n = _dyld_image_count();
+    for (i = 0; i < n; i++) {
+        const char *nm = _dyld_get_image_name(i);
+        unsigned long b;
+        if (!nm || !strstr(nm, "libmodmgr.dylib")) continue;
+        b = (unsigned long)_dyld_get_image_header(i);
+        if (!b) return;
+        g_mm[MM_OPEN]   = b + 0xE668CUL;
+        g_mm[MM_FOPEN]  = b + 0xE6764UL;
+        g_mm[MM_STAT]   = b + 0xE6954UL;
+        g_mm[MM_LSTAT]  = b + 0xE6968UL;
+        g_mm[MM_ACCESS] = b + 0xE697CUL;
+        g_mm_ready = 1;
+        return;
+    }
+}
+
+static int mm_open_c(const char *p, int fl, mode_t md) {
+    mm_chain_init();
+    if (g_mm[MM_OPEN]) return ((int (*)(const char *, int, ...))g_mm[MM_OPEN])(p, fl, md);
+    return open(p, fl, md);
+}
+static FILE *mm_fopen_c(const char *p, const char *m) {
+    mm_chain_init();
+    if (g_mm[MM_FOPEN]) return ((FILE * (*)(const char *, const char *))g_mm[MM_FOPEN])(p, m);
+    return fopen(p, m);
+}
+static int mm_stat_c(const char *p, struct stat *s) {
+    mm_chain_init();
+    if (g_mm[MM_STAT]) return ((int (*)(const char *, struct stat *))g_mm[MM_STAT])(p, s);
+    return stat(p, s);
+}
+static int mm_lstat_c(const char *p, struct stat *s) {
+    mm_chain_init();
+    if (g_mm[MM_LSTAT]) return ((int (*)(const char *, struct stat *))g_mm[MM_LSTAT])(p, s);
+    return lstat(p, s);
+}
+static int mm_access_c(const char *p, int m) {
+    mm_chain_init();
+    if (g_mm[MM_ACCESS]) return ((int (*)(const char *, int))g_mm[MM_ACCESS])(p, m);
+    return access(p, m);
+}
+
 static char g_note[512];
 static int g_notes = 0;
 
@@ -256,7 +319,7 @@ int my_open(const char *path, int flags, ...)
             return open(buf, flags, mode);
         }
     }
-    return open(path, flags, mode);
+    return mm_open_c(path, flags, mode);
 }
 
 /* 0x4130 - 仅对只读模式(首字符 'r' 且不含 '+')生效 */
@@ -274,7 +337,7 @@ FILE *my_fopen(const char *path, const char *mode)
         if (redirect2(path, buf, NULL) && stat(buf, &st) == 0)
             return fopen(buf, mode);
     }
-    return fopen(path, mode);
+    return mm_fopen_c(path, mode);
 }
 
 /* 0x4290 */
@@ -290,7 +353,7 @@ int my_stat(const char *path, struct stat *sb)
     }
     if (redirect2(path, buf, NULL) && stat(buf, &tmp) == 0)
         path = buf;
-    return stat(path, sb);
+    return mm_stat_c(path, sb);
 }
 
 /* 0x4398 - 与 my_stat 同构，最后走 lstat */
@@ -306,7 +369,7 @@ int my_lstat(const char *path, struct stat *sb)
     }
     if (redirect2(path, buf, NULL) && stat(buf, &tmp) == 0)
         path = buf;
-    return lstat(path, sb);
+    return mm_lstat_c(path, sb);
 }
 
 /* 0x44a0 - 要求写权限(W_OK)时不重定向 */
@@ -324,7 +387,7 @@ int my_access(const char *path, int mode)
         if (redirect2(path, buf, NULL) && stat(buf, &tmp) == 0)
             path = buf;
     }
-    return access(path, mode);
+    return mm_access_c(path, mode);
 }
 
 /* ---- 2) 目录三件套：成对打开 + 合并列举 */
@@ -541,7 +604,19 @@ struct cm_interpose { const void *repl; const void *orig; };
  * 的 mkdir -p ~/Documents/DoNotStarveTogether/mods。去掉 interpose 表、保留
  * constructor，既消除冲突又保留目录，且对 dyld 两种 interpose 语义都成立。
  */
-#if defined(CM_DIR_HOOKS) && CM_DIR_HOOKS
+#if defined(CM_CHAIN_HOOKS) && CM_CHAIN_HOOKS
+/* v29：9 条全注册，但未命中 ../mods 的调用一律转给 libmodmgr 实体（见上），
+ * 因此不会像早期那样把它的虚拟 scripts.zip 钩子跳过去。 */
+CM_INTERPOSE(my_open,      open);
+CM_INTERPOSE(my_fopen,     fopen);
+CM_INTERPOSE(my_stat,      stat);
+CM_INTERPOSE(my_lstat,     lstat);
+CM_INTERPOSE(my_access,    access);
+CM_INTERPOSE(my_opendir,   opendir);
+CM_INTERPOSE(my_readdir,   readdir);
+CM_INTERPOSE(my_closedir,  closedir);
+CM_INTERPOSE(my_rewinddir, rewinddir);
+#elif defined(CM_DIR_HOOKS) && CM_DIR_HOOKS
 /* v28：只注册目录相关 4 条。
  * 从 libmodmgr 镜像的 __DATA,__interpose 段实测出它只占 5 条
  * （0xE668C open / 0xE6764 fopen / 0xE6954 stat / 0xE6968 lstat / 0xE697C access），
