@@ -848,8 +848,9 @@ static void dstm_try_install(void) {
 
 __attribute__((constructor)) static void dstm_hook_ctor(void) {
     dstm_log(@"cloud hook ctor, base=%@", kBase);
-    /* v17: 镜像已全部映射，立刻先打一次槽，别等 _SDLHostLayerViewController 出现，
-     * 以免 libmodmgr 在 ctor 阶段就把虚拟 zip 算完并缓存。 */
+    /* v17: 镜像已全部映射， ctor 里立刻先打一次槽（只比 dstm_log_sha 不安装是个漏洞），
+     * 别等 _SDLHostLayerViewController 出现，以先于一切虚拟 zip 计筩。 */
+    cm_install_sha_hook();
     dstm_log_sha("ctor");
     dispatch_async(dispatch_get_main_queue(), ^{ dstm_try_install(); });
 }
