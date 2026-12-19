@@ -770,21 +770,19 @@ static void dstm_patch_start_gate(void) {
     if (!base) { dstm_log(@"start-gate: libmodmgr image NOT FOUND"); return; }
     uintptr_t addr = base + 0x39140UL;
     uint32_t *p = (uint32_t *)addr;
-    if (p[0] == 0xD503201Fu) { dstm_log(@"start-gate: already patched"); patched = 1; return; }
-    uintptr_t pg = addr & ~(uintptr_t)0x3FFF;
-    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)pg, 0x4000, 0,
-                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-    if (kr != KERN_SUCCESS) {
-        int mp = mprotect((void *)pg, 0x4000, PROT_READ | PROT_WRITE | PROT_EXEC);
-        dstm_log(@"start-gate: vm_protect kr=%d, mprotect=%d", (int)kr, mp);
-        if (mp != 0) { dstm_log(@"start-gate PATCH FAILED (no writable code page)"); return; }
+    /* 2026-12-19 定论：绝不改 libmodmgr 的 __TEXT,__text。
+     * 0xeb0b0 会对整个 __text 节算 SHA256，写进 0xeabe0 的 128B 表，
+     * 再经 0xea99c 派生 key、0xea5ec 用 HMAC 选出
+     * <bundle>/<dir>/<16hex><suffix> 这 31 个加密分片之一来还原虚拟 scripts.zip。
+     * 只要 __text 有一个字节不同（运行时 NOP 同样算），SHA256 就变、分片路径全错、
+     * 引擎 "Mounting ... scripts.zip skipped." -> main.lua 加载失败 -> 卡住。
+     * 磁盘级 NOP 与运行时 vm_protect NOP 都必须停掉（后者还会触发 v6 那种闪退）。 */
+    if (p[0] == 0xD503201Fu) {
+        dstm_log(@"start-gate: disk NOP present (virtual zip hash CHANGED)");
+    } else {
+        dstm_log(@"start-gate: original libmodmgr, runtime patch DISABLED (__text kept intact)");
     }
-    uint32_t o0 = p[0], o1 = p[1], o2 = p[2], o3 = p[3];
-    p[0] = 0xD503201Fu; p[1] = 0xD503201Fu; p[2] = 0xD503201Fu; p[3] = 0xD503201Fu;
-    sys_icache_invalidate((void *)p, 16);
-    vm_protect(mach_task_self(), (vm_address_t)pg, 0x4000, 0, VM_PROT_READ | VM_PROT_EXECUTE);
     patched = 1;
-    dstm_log(@"start-gate PATCHED at %p (was %08x %08x %08x %08x -> NOP)", (void *)p, o0, o1, o2, o3);
 }
 
 /* ---------------- 安装 hook ---------------- */
