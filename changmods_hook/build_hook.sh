@@ -18,7 +18,13 @@ COMMON="-arch arm64 -target arm64-apple-ios12.0 -isysroot $SDK -Os -g0"
 #      我们的 my_fopen 拦下 → 互相回调无限递归 → 启动即崩。
 #    v30：回到 v28 已真机验证的配置（只注册目录 4 条，不碰 open/fopen/stat/
 #      lstat/access），那个版本能正常进游戏且引擎已能列出 3 个模组名。
-clang $COMMON -DCM_DIR_HOOKS=1 -DCM_FIX_ROOT_LEN=1 -c changmods.c -o changmods.o
+# 1) changmods.c
+#    v31：回到 CM_NO_INTERPOSE（v21–v26 真机验证过的配置：能进游戏、能下载、不闪退）。
+#      本版只加一个变量：调 libmodmgr 自己的原生登记函数 sub_e65d0(0xE65D0) 把模组根
+#      交给原生（详见 changmods_hook.m 的 dstm_register_mod_root 注释）。
+#      依据：v28 的 4 条目录 hook 一行 [cm] redirect 都没命中（引擎拿名字走的是
+#      manifest.dat，不走我们的 opendir），属于无效噪声；v29 接管 open/fopen 直接递归闪退。
+clang $COMMON -DCM_NO_INTERPOSE -c changmods.c -o changmods.o
 
 # 2) hook（ObjC runtime）—— 需要 -fobjc-arc
 clang $COMMON -fobjc-arc -c changmods_hook.m -o changmods_hook.o
