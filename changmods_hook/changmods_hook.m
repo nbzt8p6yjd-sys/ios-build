@@ -1,80 +1,513 @@
 /*
- * DSTM 验证替换 hook —— 编进 ChangMods.dylib（不新增 dylib）
+ * DSTM 云端化 hook —— 编进 ChangMods.dylib（不新增 dylib）
  *
- * 只做一件事：把 QKLoginVC.check 的验证源从夸克换成自有服务器。
- * 服务器下发 {"ok":true} -> 走原来的成功路径（setFinished + dismiss）。
- * 不改登录页、不改网页、不种 cookie、不动 libmodmgr 二进制。
+ * 目标：把悬浮窗模组管理器里所有依赖夸克的路径切到自有云服务器：
+ *   1) 界面 UI 在线化：mm://.../ui.html 从 http://<server>/ui.html 拉取（后台可编辑，改完重启即生效）
+ *   2) 登录/验证：auth_sync -> 云 /api/game_check（不再弹夸克登录）
+ *   3) 模组目录：lib_list -> 云 /api/game_mods
+ *   4) 模组下载安装：lib_download -> 云 /api/game_download/<id>，本地解压到 mods 目录
+ *   5) 更新/公告：check_updates -> 云 notice
+ *   6) qk_* 夸克命令全部吞掉，不拉起夸克 App / 网页
+ *
+ * 只 swizzle libmodmgr 的 _SDLHostLayerViewController 两个方法：
+ *   - handle:                         （JS -> native 命令分发）
+ *   - webView:startURLSchemeTask:     （mm:// 资源响应，替换 ui.html）
  */
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
+#import <WebKit/WebKit.h>
+#import <zlib.h>
+#import <stdio.h>
+#import <stdlib.h>
+#import <string.h>
+#import <sys/stat.h>
+#import <unistd.h>
 
-static NSString *const kCheckURL = @"http://116.62.42.84/api/game_check";
-static IMP g_orig_check = NULL;
+static NSString *const kBase = @"http://116.62.42.84";
+static NSString *const kNick = @"云用户";
 
-#define DSTMLOG(fmt, ...) NSLog(@"[DSTM-HOOK] " fmt, ##__VA_ARGS__)
+static IMP g_orig_handle = NULL;
+static IMP g_orig_scheme = NULL;
+static NSInteger g_catalog_count = 0;
+static NSObject *g_log_lock = nil;
 
-static void hooked_check(id self, SEL _cmd) {
-    /* 状态位：checking/finished 为 YES 就别重复检查 */
-    BOOL checking = NO, finished = NO;
-    @try {
-        checking = [[self valueForKey:@"checking"] boolValue];
-        finished = [[self valueForKey:@"finished"] boolValue];
-    } @catch (NSException *e) {
-        DSTMLOG(@"read state failed: %@", e);
+/* ---------------- 日志：同步写进原生 modmgr.log ---------------- */
+static void dstm_log(NSString *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    NSLog(@"[DSTM-HOOK] %@", s);
+
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        g_log_lock = [[NSObject alloc] init];
+    });
+    @synchronized (g_log_lock) {
+        NSDateFormatter *df = [[NSDateFormatter alloc] init];
+        df.dateFormat = @"MM-dd HH:mm:ss";
+        NSString *ts = [df stringFromDate:[NSDate date]];
+        NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/DoNotStarveTogether"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *path = [dir stringByAppendingPathComponent:@"modmgr.log"];
+        FILE *f = fopen(path.fileSystemRepresentation, "a");
+        if (f) {
+            fprintf(f, "%s [DSTM-HOOK] %s\n", ts.UTF8String, s.UTF8String);
+            fclose(f);
+        }
     }
-    if (checking || finished) return;
-
-    DSTMLOG(@"check -> asking self-hosted server");
-
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:kCheckURL]
-                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                                   timeoutInterval:10.0];
-    [req setHTTPMethod:@"GET"];
-
-    NSURLSessionDataTask *task = [[NSURLSession sharedSession]
-        dataTaskWithRequest:req
-          completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-            if (err) {
-                DSTMLOG(@"check network error: %@ -> fallback original", err.localizedDescription);
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    if (g_orig_check) ((void (*)(id, SEL))g_orig_check)(self, _cmd);
-                });
-                return;
-            }
-            NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-            BOOL ok = [[j objectForKey:@"ok"] boolValue];
-            DSTMLOG(@"check server ok=%d body=%@", ok, j);
-            if (!ok) return;   /* 服务器不下发通过 -> 停在登录页，不动 */
-
-            dispatch_async(dispatch_get_main_queue(), ^{
-                @try {
-                    [self setValue:@YES forKey:@"finished"];
-                    DSTMLOG(@"check PASSED -> setFinished=YES, dismiss");
-                    [self performSelector:@selector(close)];
-                } @catch (NSException *e) {
-                    DSTMLOG(@"finalize failed: %@", e);
-                }
-            });
-        }];
-    [task resume];
 }
 
-static void install_hook(void) {
-    DSTMLOG(@"install start");
-    Class cls = objc_getClass("QKLoginVC");
-    if (!cls) {
-        DSTMLOG(@"QKLoginVC NOT FOUND");
+/* ---------------- 基础工具 ---------------- */
+static void dstm_get(NSString *urlStr, void (^done)(NSData *data, NSError *err)) {
+    NSURL *u = [NSURL URLWithString:urlStr];
+    if (!u) {
+        NSError *e = [NSError errorWithDomain:@"dstm" code:1 userInfo:@{NSLocalizedDescriptionKey: @"bad url"}];
+        dispatch_async(dispatch_get_main_queue(), ^{ done(nil, e); });
         return;
     }
-    Method m = class_getInstanceMethod(cls, @selector(check));
-    if (m) {
-        g_orig_check = method_setImplementation(m, (IMP)hooked_check);
-        DSTMLOG(@"swizzled check (orig=%p)", g_orig_check);
-    } else {
-        DSTMLOG(@"check method NOT FOUND");
+    NSURLRequest *req = [NSURLRequest requestWithURL:u
+                                         cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                     timeoutInterval:12.0];
+    NSURLSessionDataTask *t = [[NSURLSession sharedSession]
+        dataTaskWithRequest:req
+          completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+            dispatch_async(dispatch_get_main_queue(), ^{ done(data, err); });
+          }];
+    [t resume];
+}
+
+static void dstm_reply(id self, id cb, NSDictionary *obj) {
+    if (!cb || cb == [NSNull null]) return;
+    SEL sel = sel_registerName("reply:obj:");
+    if ([self respondsToSelector:sel]) {
+        ((void (*)(id, SEL, id, id))objc_msgSend)(self, sel, cb, obj ?: @{});
     }
 }
 
-__attribute__((constructor)) static void dst_hook_ctor(void) {
-    install_hook();
+static NSDictionary *dstm_json(NSData *data) {
+    if (!data.length) return nil;
+    id j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    return [j isKindOfClass:[NSDictionary class]] ? j : nil;
+}
+
+/* ---------------- ZIP 解压（仅 mod 包常用的 store/deflate） ---------------- */
+static uint32_t z_rd32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint16_t z_rd16(const unsigned char *p) {
+    return (uint16_t)(p[0] | (p[1] << 8));
+}
+static void z_mkdirs(const char *path) {
+    char tmp[4096];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    size_t n = strlen(tmp);
+    for (size_t i = 1; i < n; i++) {
+        if (tmp[i] == '/') {
+            tmp[i] = 0;
+            mkdir(tmp, 0755);
+            tmp[i] = '/';
+        }
+    }
+    mkdir(tmp, 0755);
+}
+
+/* 返回解出的文件数；<0 表示失败 */
+static int dstm_zip_extract(const char *zipPath, const char *destDir) {
+    FILE *f = fopen(zipPath, "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END);
+    long fsz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fsz < 22) { fclose(f); return -2; }
+
+    long taillen = fsz > 70000 ? 70000 : fsz;
+    unsigned char *tail = (unsigned char *)malloc((size_t)taillen);
+    fseek(f, fsz - taillen, SEEK_SET);
+    if (fread(tail, 1, (size_t)taillen, f) != (size_t)taillen) { free(tail); fclose(f); return -2; }
+    long eo = -1;
+    for (long i = taillen - 22; i >= 0; i--) {
+        if (tail[i] == 0x50 && tail[i + 1] == 0x4b && tail[i + 2] == 0x05 && tail[i + 3] == 0x06) { eo = i; break; }
+    }
+    if (eo < 0) { free(tail); fclose(f); return -3; }
+    uint32_t cdSize = z_rd32(tail + eo + 12);
+    uint32_t cdOff = z_rd32(tail + eo + 16);
+    free(tail);
+    if (cdOff == 0xffffffffu || cdSize == 0xffffffffu || cdSize > 64u * 1024u * 1024u) { fclose(f); return -4; }
+
+    unsigned char *cd = (unsigned char *)malloc(cdSize ? cdSize : 1);
+    if (!cd) { fclose(f); return -4; }
+    fseek(f, (long)cdOff, SEEK_SET);
+    if (fread(cd, 1, cdSize, f) != cdSize) { free(cd); fclose(f); return -4; }
+
+    unsigned pos = 0;
+    int count = 0;
+    while (pos + 46 <= cdSize && z_rd32(cd + pos) == 0x02014b50u) {
+        uint16_t flag = z_rd16(cd + pos + 8);
+        uint16_t method = z_rd16(cd + pos + 10);
+        uint32_t csize = z_rd32(cd + pos + 20);
+        uint32_t usize = z_rd32(cd + pos + 24);
+        uint16_t nlen = z_rd16(cd + pos + 28);
+        uint16_t elen = z_rd16(cd + pos + 30);
+        uint16_t clen = z_rd16(cd + pos + 32);
+        uint32_t loff = z_rd32(cd + pos + 42);
+        const unsigned char *name = cd + pos + 46;
+        unsigned nextpos = pos + 46u + nlen + elen + clen;
+        if (nextpos > cdSize) break;
+
+        if (flag & 0x1) { pos = nextpos; continue; }        /* 加密条目跳过 */
+        if (nlen == 0 || nlen > 1200) { pos = nextpos; continue; }
+
+        char rel[1300];
+        size_t rl = 0;
+        int bad = 0;
+        for (uint16_t i = 0; i < nlen; i++) {
+            unsigned char c = name[i];
+            if (c == '\\') c = '/';
+            if (c == 0) { bad = 1; break; }
+            if (c == '.' && i + 1 < nlen && name[i + 1] == '.' &&
+                (i + 2 == nlen || name[i + 2] == '/' || name[i + 2] == '\\')) { bad = 1; break; }
+            if (i == 0 && c == '/') { bad = 1; break; }
+            rel[rl++] = (char)c;
+        }
+        rel[rl] = 0;
+        if (bad || rl == 0) { pos = nextpos; continue; }
+        if (strncmp(rel, "__MACOSX", 8) == 0 || strstr(rel, "/__MACOSX/") ||
+            strstr(rel, ".DS_Store") || strcmp(rel, "Thumbs.db") == 0) { pos = nextpos; continue; }
+
+        size_t len = rl;
+        if (rel[len - 1] == '/') {
+            char full[4096];
+            snprintf(full, sizeof(full), "%s/%s", destDir, rel);
+            z_mkdirs(full);
+            pos = nextpos;
+            continue;
+        }
+
+        unsigned char lh[30];
+        fseek(f, (long)loff, SEEK_SET);
+        if (fread(lh, 1, 30, f) != 30 || z_rd32(lh) != 0x04034b50u) { pos = nextpos; continue; }
+        uint16_t lnl = z_rd16(lh + 26), lel = z_rd16(lh + 28);
+        long dataOff = (long)loff + 30 + lnl + lel;
+
+        char full[4096];
+        snprintf(full, sizeof(full), "%s/%s", destDir, rel);
+        char dir[4096];
+        snprintf(dir, sizeof(dir), "%s", full);
+        char *sl = strrchr(dir, '/');
+        if (sl) { *sl = 0; z_mkdirs(dir); }
+
+        if (csize > 200u * 1024u * 1024u || usize > 400u * 1024u * 1024u) { pos = nextpos; continue; }
+        fseek(f, dataOff, SEEK_SET);
+        unsigned char *in = (unsigned char *)malloc(csize ? csize : 1);
+        if (!in) { pos = nextpos; continue; }
+        if (fread(in, 1, csize, f) != csize) { free(in); pos = nextpos; continue; }
+
+        int ok = 0;
+        if (method == 0) {
+            FILE *o = fopen(full, "wb");
+            if (o) { if (fwrite(in, 1, csize, o) == csize) ok = 1; fclose(o); }
+            if (!ok) remove(full);
+        } else if (method == 8) {
+            FILE *o = fopen(full, "wb");
+            if (o) {
+                z_stream zs;
+                memset(&zs, 0, sizeof(zs));
+                if (inflateInit2(&zs, -MAX_WBITS) == Z_OK) {
+                    zs.next_in = in;
+                    zs.avail_in = csize;
+                    unsigned char outbuf[65536];
+                    int zr;
+                    do {
+                        zs.next_out = outbuf;
+                        zs.avail_out = sizeof(outbuf);
+                        zr = inflate(&zs, Z_NO_FLUSH);
+                        size_t have = sizeof(outbuf) - zs.avail_out;
+                        if (have) fwrite(outbuf, 1, have, o);
+                    } while (zr == Z_OK);
+                    inflateEnd(&zs);
+                    if (zr == Z_STREAM_END) ok = 1;
+                }
+                fclose(o);
+                if (!ok) remove(full);
+            }
+        }
+        free(in);
+        if (ok) count++;
+        pos = nextpos;
+    }
+    free(cd);
+    fclose(f);
+    return count;
+}
+
+/* ---------------- JS 命令处理 ---------------- */
+static void dstm_auth_sync(id self, id cb) {
+    dstm_log(@"cmd auth_sync -> %@/api/game_check", kBase);
+    dstm_get([kBase stringByAppendingString:@"/api/game_check"], ^(NSData *data, NSError *err) {
+        NSDictionary *out;
+        if (err) {
+            dstm_log(@"auth_sync network error: %@", err.localizedDescription);
+            out = @{@"ok": @NO, @"error": [NSString stringWithFormat:@"云服务器连接失败：%@", err.localizedDescription ?: @"timeout"]};
+        } else {
+            NSDictionary *j = dstm_json(data);
+            if (j && [j[@"ok"] boolValue]) {
+                NSDateFormatter *df = [[NSDateFormatter alloc] init];
+                df.dateFormat = @"yyyy-MM-dd";
+                NSString *day = [df stringFromDate:[NSDate date]];
+                dstm_log(@"auth_sync passed, pass_date=%@ catalog=%ld", day, (long)g_catalog_count);
+                out = @{@"ok": @YES, @"logged": @YES, @"pass_ok": @YES, @"pass_date": day,
+                        @"nick": kNick, @"catalog_count": @(g_catalog_count)};
+            } else {
+                dstm_log(@"auth_sync denied by cloud server");
+                out = @{@"ok": @NO, @"error": @"云服务器验证未通过"};
+            }
+        }
+        dstm_reply(self, cb, out);
+    });
+}
+
+static void dstm_lib_list(id self, id cb) {
+    dstm_log(@"cmd lib_list -> %@/api/game_mods", kBase);
+    dstm_get([kBase stringByAppendingString:@"/api/game_mods"], ^(NSData *data, NSError *err) {
+        NSDictionary *j = err ? nil : dstm_json(data);
+        NSArray *mods = (j && [j[@"mods"] isKindOfClass:[NSArray class]]) ? j[@"mods"] : nil;
+        if (!mods) {
+            NSString *em = err ? err.localizedDescription : @"返回数据异常";
+            dstm_log(@"lib_list failed: %@", em);
+            dstm_reply(self, cb, @{@"items": @[], @"logged": @YES, @"nick": kNick,
+                                   @"missing_remote": @YES, @"error": em ?: @"cloud error"});
+            return;
+        }
+        NSMutableArray *items = [NSMutableArray array];
+        for (id mo in mods) {
+            if (![mo isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary *m = (NSDictionary *)mo;
+            NSString *mid = [m[@"id"] isKindOfClass:[NSString class]] ? m[@"id"] : @"";
+            NSString *nm = [m[@"name"] isKindOfClass:[NSString class]] ? m[@"name"] : mid;
+            if (!mid.length) continue;
+            [items addObject:@{
+                @"n": nm, @"u": mid, @"mid": mid, @"p": @"", @"zp": @"", @"src": @"cloud",
+                @"cat": [m[@"cat"] isKindOfClass:[NSString class]] ? m[@"cat"] : @"云端",
+                @"ver": [m[@"ver"] isKindOfClass:[NSString class]] ? m[@"ver"] : @"",
+                @"dver": [m[@"dver"] isKindOfClass:[NSString class]] ? m[@"dver"] : @"",
+                @"desc": [m[@"desc"] isKindOfClass:[NSString class]] ? m[@"desc"] : @"",
+                @"inst": @NO,
+            }];
+        }
+        g_catalog_count = (NSInteger)items.count;
+        dstm_log(@"lib_list reply %lu items", (unsigned long)items.count);
+        dstm_reply(self, cb, @{@"items": items, @"updated_at": @"", @"logged": @YES,
+                               @"nick": kNick, @"missing_remote": @NO});
+    });
+}
+
+static void dstm_fix_single_root(NSString *dest) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if ([fm fileExistsAtPath:[dest stringByAppendingPathComponent:@"modinfo.lua"]]) return;
+    NSArray *sub = [fm contentsOfDirectoryAtPath:dest error:nil];
+    NSMutableArray *real = [NSMutableArray array];
+    for (NSString *s in sub) {
+        if ([s hasPrefix:@"__MACOSX"] || [s hasPrefix:@"."]) continue;
+        [real addObject:s];
+    }
+    if (real.count != 1) return;
+    NSString *innerName = real[0];
+    NSString *inner = [dest stringByAppendingPathComponent:innerName];
+    BOOL isDir = NO;
+    if (![fm fileExistsAtPath:inner isDirectory:&isDir] || !isDir) return;
+    if (![fm fileExistsAtPath:[inner stringByAppendingPathComponent:@"modinfo.lua"]]) return;
+    NSString *tmp = [dest stringByAppendingString:@".dstm_swap"];
+    [fm removeItemAtPath:tmp error:nil];
+    if ([fm moveItemAtPath:dest toPath:tmp error:nil]) {
+        NSString *inner2 = [tmp stringByAppendingPathComponent:innerName];
+        if ([fm moveItemAtPath:inner2 toPath:dest error:nil]) {
+            [fm removeItemAtPath:tmp error:nil];
+        } else {
+            [fm moveItemAtPath:tmp toPath:dest error:nil];
+        }
+    }
+}
+
+static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
+    NSArray *items = [msg[@"items"] isKindOfClass:[NSArray class]] ? msg[@"items"] : nil;
+    if (!items.count) { dstm_reply(self, cb, @{@"error": @"没有可下载的模组"}); return; }
+    dstm_log(@"cmd lib_download start items=%lu", (unsigned long)items.count);
+    NSString *modsRoot = [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/DoNotStarveTogether"]
+                          stringByAppendingPathComponent:@"mods"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:modsRoot withIntermediateDirectories:YES attributes:nil error:nil];
+
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSMutableArray *okNames = [NSMutableArray array];
+        NSString *errMsg = nil;
+        NSFileManager *fm = [NSFileManager defaultManager];
+        for (id it in items) {
+            if (![it isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary *d = (NSDictionary *)it;
+            NSString *mid = [d[@"u"] isKindOfClass:[NSString class]] ? d[@"u"] : ([d[@"mid"] isKindOfClass:[NSString class]] ? d[@"mid"] : @"");
+            NSString *nm = [d[@"n"] isKindOfClass:[NSString class]] ? d[@"n"] : mid;
+            if (!mid.length) continue;
+            NSString *enc = [mid stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLPathAllowedCharacterSet]];
+            NSString *url = [NSString stringWithFormat:@"%@/api/game_download/%@", kBase, enc];
+            NSError *e = nil;
+            NSData *data = [NSData dataWithContentsOfURL:[NSURL URLWithString:url] options:0 error:&e];
+            if (!data.length || e) {
+                errMsg = [NSString stringWithFormat:@"下载「%@」失败：%@", nm, e.localizedDescription ?: @"无数据"];
+                break;
+            }
+            NSString *tmpZip = [NSTemporaryDirectory() stringByAppendingPathComponent:@"dstm_cloud_mod.zip"];
+            [fm removeItemAtPath:tmpZip error:nil];
+            if (![data writeToFile:tmpZip atomically:YES]) { errMsg = @"写入临时文件失败"; break; }
+
+            NSString *dirName = [nm stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+            dirName = [dirName stringByReplacingOccurrencesOfString:@":" withString:@"_"];
+            if (!dirName.length) dirName = @"cloudmod";
+            NSString *dest = [modsRoot stringByAppendingPathComponent:dirName];
+            for (NSString *suf in @[@"", @".disabled", @".off"]) {
+                [fm removeItemAtPath:[dest stringByAppendingString:suf] error:nil];
+            }
+            int rc = dstm_zip_extract([tmpZip fileSystemRepresentation], [dest fileSystemRepresentation]);
+            [fm removeItemAtPath:tmpZip error:nil];
+            dstm_log(@"lib_download %@ rc=%d (%lu bytes)", nm, rc, (unsigned long)data.length);
+            if (rc <= 0) {
+                [fm removeItemAtPath:dest error:nil];
+                errMsg = [NSString stringWithFormat:@"解压「%@」失败(rc=%d)", nm, rc];
+                break;
+            }
+            dstm_fix_single_root(dest);
+            [okNames addObject:nm];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (errMsg) {
+                dstm_log(@"lib_download failed: %@", errMsg);
+                dstm_reply(self, cb, @{@"error": errMsg});
+            } else {
+                dstm_log(@"lib_download done: %@", okNames);
+                dstm_reply(self, cb, @{@"ok": @YES, @"installed": okNames});
+            }
+        });
+    });
+}
+
+static void dstm_check_updates(id self, id cb) {
+    dstm_log(@"cmd check_updates -> cloud");
+    dstm_get([kBase stringByAppendingString:@"/api/game_mods"], ^(NSData *data, NSError *err) {
+        NSDictionary *j = err ? nil : dstm_json(data);
+        NSMutableDictionary *out = [NSMutableDictionary dictionary];
+        out[@"updates"] = @[];
+        if (j) {
+            if ([j[@"notice"] isKindOfClass:[NSString class]]) out[@"notice"] = j[@"notice"];
+            if ([j[@"notice_date"] isKindOfClass:[NSString class]]) out[@"notice_date"] = j[@"notice_date"];
+        }
+        dstm_reply(self, cb, out);
+    });
+}
+
+static void dstm_handle(id self, SEL _cmd, id msg) {
+    if ([msg isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *m = (NSDictionary *)msg;
+        id cmdObj = m[@"cmd"];
+        NSString *cmd = [cmdObj isKindOfClass:[NSString class]] ? cmdObj : nil;
+        id cb = m[@"cb"];
+        if (cmd.length) {
+            if ([cmd isEqualToString:@"auth_sync"]) { dstm_auth_sync(self, cb); return; }
+            if ([cmd isEqualToString:@"lib_list"]) { dstm_lib_list(self, cb); return; }
+            if ([cmd isEqualToString:@"lib_download"]) { dstm_lib_download(self, cb, m); return; }
+            if ([cmd isEqualToString:@"check_updates"]) { dstm_check_updates(self, cb); return; }
+            if ([cmd hasPrefix:@"qk_"]) {
+                /* 夸克登录/打开/复制/登出等命令全部吞掉，只回空包，不拉起夸克 */
+                dstm_log(@"swallow quark cmd: %@", cmd);
+                dstm_reply(self, cb, @{});
+                return;
+            }
+        }
+    }
+    if (g_orig_handle) ((void (*)(id, SEL, id))g_orig_handle)(self, _cmd, msg);
+}
+
+/* ---------------- mm:// 资源拦截：ui.html 走云服务器 ---------------- */
+static void dstm_start_scheme(id self, SEL _cmd, id webView, id task) {
+    @try {
+        NSURL *url = [task respondsToSelector:@selector(request)] ? [[task request] URL] : nil;
+        NSString *path = url.path ?: @"/";
+        if ([path isEqualToString:@"/"] || [path isEqualToString:@"/ui.html"]) {
+            NSString *ui = [kBase stringByAppendingString:@"/ui.html"];
+            dstm_log(@"scheme ui request -> %@", ui);
+            NSURLRequest *req = [NSURLRequest requestWithURL:[NSURL URLWithString:ui]
+                                                 cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                             timeoutInterval:10.0];
+            [[[NSURLSession sharedSession] dataTaskWithRequest:req
+                completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+                    BOOL good = (!err && data.length > 1024);
+                    if (good) {
+                        /* 简单确认拿到的是 HTML 而不是错误页 */
+                        NSData *head = [data subdataWithRange:NSMakeRange(0, MIN(data.length, 512))];
+                        NSString *hs = [[NSString alloc] initWithData:head encoding:NSUTF8StringEncoding] ?: @"";
+                        if (!([hs rangeOfString:@"<html" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                              [hs rangeOfString:@"<!doctype" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
+                            good = NO;
+                        }
+                    }
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (good) {
+                            @try {
+                                NSURLResponse *r = [[NSURLResponse alloc] initWithURL:url
+                                                                             MIMEType:@"text/html"
+                                                                expectedContentLength:(NSInteger)data.length
+                                                                 textEncodingName:@"utf-8"];
+                                [task didReceiveResponse:r];
+                                [task didReceiveData:data];
+                                [task didFinish];
+                                dstm_log(@"cloud ui served: %lu bytes", (unsigned long)data.length);
+                            } @catch (NSException *e) {
+                                dstm_log(@"cloud ui deliver exception: %@", e);
+                            }
+                        } else {
+                            dstm_log(@"cloud ui fetch failed: %@ -> fallback embedded ui",
+                                     err ? err.localizedDescription : @"bad body");
+                            if (g_orig_scheme) ((void (*)(id, SEL, id, id))g_orig_scheme)(self, _cmd, webView, task);
+                        }
+                    });
+                }] resume];
+            return;
+        }
+    } @catch (NSException *e) {
+        dstm_log(@"scheme hook exception: %@", e);
+    }
+    if (g_orig_scheme) ((void (*)(id, SEL, id, id))g_orig_scheme)(self, _cmd, webView, task);
+}
+
+/* ---------------- 安装 hook ---------------- */
+static int g_install_tries = 0;
+static void dstm_install(void) {
+    Class cls = objc_getClass("_SDLHostLayerViewController");
+    if (!cls) return;
+    Method m = class_getInstanceMethod(cls, sel_registerName("handle:"));
+    if (m && !g_orig_handle) {
+        g_orig_handle = method_setImplementation(m, (IMP)dstm_handle);
+        dstm_log(@"swizzled handle: (orig=%p)", g_orig_handle);
+    }
+    Method s = class_getInstanceMethod(cls, sel_registerName("webView:startURLSchemeTask:"));
+    if (s && !g_orig_scheme) {
+        g_orig_scheme = method_setImplementation(s, (IMP)dstm_start_scheme);
+        dstm_log(@"swizzled webView:startURLSchemeTask: (orig=%p)", g_orig_scheme);
+    }
+    if (!m) dstm_log(@"handle: NOT FOUND");
+    if (!s) dstm_log(@"webView:startURLSchemeTask: NOT FOUND");
+}
+
+static void dstm_try_install(void) {
+    if (objc_getClass("_SDLHostLayerViewController")) { dstm_install(); return; }
+    if (++g_install_tries < 100) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ dstm_try_install(); });
+    } else {
+        dstm_log(@"host VC class NOT FOUND after retries");
+    }
+}
+
+__attribute__((constructor)) static void dstm_hook_ctor(void) {
+    dstm_log(@"cloud hook ctor, base=%@", kBase);
+    dispatch_async(dispatch_get_main_queue(), ^{ dstm_try_install(); });
 }
