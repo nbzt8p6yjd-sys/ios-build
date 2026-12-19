@@ -65,6 +65,26 @@ static void dstm_log(NSString *fmt, ...) {
     }
 }
 
+/* ---------------- 向悬浮窗 UI 推送进度事件（恢复原生下载进度弹窗） ---------------- */
+static void dstm_js_event(id self, NSString *name, NSDictionary *payload) {
+    if (!self || !name.length) return;
+    NSData *jd = [NSJSONSerialization dataWithJSONObject:(payload ?: @{}) options:0 error:nil];
+    NSString *arg = jd ? [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] : @"{}";
+    NSString *js = [NSString stringWithFormat:@"(function(){if(window.MM&&MM._ev){MM._ev('%@',%@);}})();", name, arg];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try {
+            id wv = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("web"));
+            SEL ev = sel_registerName("evaluateJavaScript:completionHandler:");
+            if ([wv respondsToSelector:ev]) {
+                void (^cb)(id, NSError *) = ^(id r, NSError *e) { (void)r; (void)e; };
+                ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(wv, ev, js, cb);
+            }
+        } @catch (NSException *e) {
+            dstm_log(@"js event %@ exception: %@", name, e);
+        }
+    });
+}
+
 /* ---------------- 基础工具 ---------------- */
 static void dstm_get(NSString *urlStr, void (^done)(NSInteger status, NSData *data, NSError *err)) {
     NSURL *u = [NSURL URLWithString:urlStr];
@@ -470,6 +490,8 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
     NSArray *items = [msg[@"items"] isKindOfClass:[NSArray class]] ? msg[@"items"] : nil;
     if (!items.count) { dstm_reply(self, cb, @{@"error": @"没有可下载的模组"}); return; }
     dstm_log(@"cmd lib_download start items=%lu", (unsigned long)items.count);
+    NSUInteger total = items.count;
+    dstm_js_event(self, @"import_begin", @{@"title": [NSString stringWithFormat:@"正在从云端下载并安装 %lu 个模组", (unsigned long)total]});
     NSString *tokq = dstm_tok_query();
     NSString *modsRoot = [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/DoNotStarveTogether"]
                           stringByAppendingPathComponent:@"mods"];
@@ -478,6 +500,7 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSMutableArray *okNames = [NSMutableArray array];
         NSString *errMsg = nil;
+        NSUInteger idx = 0;
         NSFileManager *fm = [NSFileManager defaultManager];
         for (id it in items) {
             if (![it isKindOfClass:[NSDictionary class]]) continue;
@@ -485,6 +508,11 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
             NSString *mid = [d[@"u"] isKindOfClass:[NSString class]] ? d[@"u"] : ([d[@"mid"] isKindOfClass:[NSString class]] ? d[@"mid"] : @"");
             NSString *nm = [d[@"n"] isKindOfClass:[NSString class]] ? d[@"n"] : mid;
             if (!mid.length) continue;
+            idx++;
+            double frac = total ? ((double)(idx - 1) / (double)total + 0.02) : 0.02;
+            if (frac > 0.98) frac = 0.98;
+            dstm_js_event(self, @"progress", @{@"frac": @(frac),
+                @"msg": [NSString stringWithFormat:@"正在下载「%@」(%lu/%lu)", nm, (unsigned long)idx, (unsigned long)total]});
             NSString *enc = [mid stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLPathAllowedCharacterSet]];
             NSString *url = [NSString stringWithFormat:@"%@/api/game_download/%@%@", kBase, enc, tokq];
             NSError *e = nil;
@@ -518,7 +546,17 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
             }
             dstm_fix_single_root(dest);
             [okNames addObject:nm];
+            double doneFrac = total ? ((double)idx / (double)total) : 1.0;
+            if (doneFrac > 0.98) doneFrac = 0.98;
+            dstm_js_event(self, @"progress", @{@"frac": @(doneFrac),
+                @"msg": [NSString stringWithFormat:@"已安装「%@」", nm]});
         }
+        NSMutableArray *results = [NSMutableArray array];
+        for (NSString *nm in okNames) {
+            [results addObject:@{@"ok": @YES, @"title": nm, @"msg": @"已安装"}];
+        }
+        NSArray *errors = errMsg ? @[errMsg] : @[];
+        dstm_js_event(self, @"import_end", @{@"results": results, @"errors": errors});
         dispatch_async(dispatch_get_main_queue(), ^{
             if (errMsg) {
                 dstm_log(@"lib_download failed: %@", errMsg);
