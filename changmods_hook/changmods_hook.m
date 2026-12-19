@@ -56,6 +56,7 @@ static void dstm_log(NSString *fmt, ...);   /* 前向声明，定义见下方 */
 
 static NSString *dstm_mods_root(void);
 static NSString *dstm_dir_name(NSString *n, NSString *mid, NSString *u, NSString *zp);
+static int dstm_is_mod_dir(NSString *root, NSString *d);
 static NSArray *dstm_local_mod_dirs(void);
 static int dstm_is_disabled_dir(NSString *dir);
 static void dstm_refresh_modsettings(void);
@@ -534,6 +535,19 @@ static NSString *dstm_mods_root(void) {
 }
 
 /* 从任意标识里提工坊号，形如 workshop-3710782781；提不到返回 nil */
+/* 一个模组目录 = 目录且内含 modinfo.lua（引擎的判据），
+ * 避免把 mods/manifest.dat 之类的文件当成模组 */
+static int dstm_is_mod_dir(NSString *root, NSString *d) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *full;
+    BOOL isDir = NO;
+    if (![d length] || [d hasPrefix:@"."]) return 0;
+    if ([d hasSuffix:@".dat"] || [d hasSuffix:@".lua"] || [d hasSuffix:@".json"]) return 0;
+    full = [root stringByAppendingPathComponent:d];
+    if (![fm fileExistsAtPath:full isDirectory:&isDir] || !isDir) return 0;
+    return [fm fileExistsAtPath:[full stringByAppendingPathComponent:@"modinfo.lua"]];
+}
+
 static NSString *dstm_ws_of(NSString *s) {
     if (![s isKindOfClass:[NSString class]] || !s.length) return nil;
     NSMutableString *run = nil;
@@ -637,9 +651,9 @@ static void dstm_refresh_modsettings(void) {
     NSArray *all = [fm contentsOfDirectoryAtPath:root error:nil];
     NSMutableArray *names = [NSMutableArray array];
     for (NSString *d in all) {
-        if ([d hasPrefix:@"."]) continue;
         if ([d hasSuffix:@".disabled"] || [d hasSuffix:@".off"]) continue;
-        if ([fm fileExistsAtPath:[root stringByAppendingPathComponent:d]]) [names addObject:d];
+        if (!dstm_is_mod_dir(root, d)) continue;
+        [names addObject:d];
     }
     NSMutableString *body = [NSMutableString stringWithString:@"return {\n\tenabled_mods={\n"];
     for (NSString *nm in names) [body appendFormat:@"\t\t[\"%@\"]=true,\n", nm];
@@ -659,9 +673,12 @@ static NSArray *dstm_local_mod_dirs(void) {
     NSMutableArray *out = [NSMutableArray array];
     for (NSString *d in all) {
         NSString *c = d;
-        if ([c hasSuffix:@".disabled"]) c = [c substringToIndex:c.length - 9];
-        else if ([c hasSuffix:@".off"]) c = [c substringToIndex:c.length - 4];
-        if (c.length && ![c hasPrefix:@"."] && ![out containsObject:c]) [out addObject:c];
+        BOOL wasDis = NO;
+        if ([c hasSuffix:@".disabled"]) { c = [c substringToIndex:c.length - 9]; wasDis = YES; }
+        else if ([c hasSuffix:@".off"]) { c = [c substringToIndex:c.length - 4]; wasDis = YES; }
+        if (!c.length) continue;
+        if (!dstm_is_mod_dir(root, wasDis ? d : c)) continue;
+        if (![out containsObject:c]) [out addObject:c];
     }
     return out;
 }
