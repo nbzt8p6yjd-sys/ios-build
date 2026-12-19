@@ -8,9 +8,14 @@ SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 echo "SDK=$SDK"
 COMMON="-arch arm64 -target arm64-apple-ios12.0 -isysroot $SDK -Os -g0"
 
-# 1) changmods.c（保留 constructor 建 mods 目录，但 CM_NO_INTERPOSE 去掉 9 条
-#    __interpose，避免与 libmodmgr 的虚拟 scripts.zip 钩子抢注册）—— 不要 -fobjc-arc
-clang $COMMON -DCM_NO_INTERPOSE -c changmods.c -o changmods.o
+# 1) changmods.c
+#    v13~v27：CM_NO_INTERPOSE 把 9 条全砍（避开与 libmodmgr 的 open/fopen/stat/
+#      lstat/access 抢注册，那会屏蔽虚拟 scripts.zip）。
+#    v28：改成 CM_DIR_HOOKS=1 —— 只注册 opendir/readdir/closedir/rewinddir 这 4 条。
+#      libmodmgr 实测不占这 4 条，所以依旧不抢注册；CM_FIX_ROOT_LEN=1 修复
+#      二进制里 g_root_len=0（0x4c60 str xzr）导致 redirect2 完全失效的缺陷。
+#      不要 -fobjc-arc
+clang $COMMON -DCM_DIR_HOOKS=1 -DCM_FIX_ROOT_LEN=1 -c changmods.c -o changmods.o
 
 # 2) hook（ObjC runtime）—— 需要 -fobjc-arc
 clang $COMMON -fobjc-arc -c changmods_hook.m -o changmods_hook.o
