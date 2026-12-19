@@ -24,7 +24,7 @@ COMMON="-arch arm64 -target arm64-apple-ios12.0 -isysroot $SDK -Os -g0"
 #      交给原生（详见 changmods_hook.m 的 dstm_register_mod_root 注释）。
 #      依据：v28 的 4 条目录 hook 一行 [cm] redirect 都没命中（引擎拿名字走的是
 #      manifest.dat，不走我们的 opendir），属于无效噪声；v29 接管 open/fopen 直接递归闪退。
-clang $COMMON -DCM_NO_INTERPOSE -c changmods.c -o changmods.o
+clang $COMMON -DCM_MODS_HOOKS=1 -DCM_FIX_ROOT_LEN=1 -c changmods.c -o changmods.o
 
 # 2) hook（ObjC runtime）—— 需要 -fobjc-arc
 clang $COMMON -fobjc-arc -c changmods_hook.m -o changmods_hook.o
