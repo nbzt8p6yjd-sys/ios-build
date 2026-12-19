@@ -8,6 +8,7 @@
  *   $HOME/Documents/DoNotStarveTogether/mods, 并合并两个目录的 readdir 结果。
  */
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -201,6 +202,51 @@ static int mm_access_c(const char *p, int m) {
 
 #endif
 
+/* ---------- v32：带递归保护的 open 级重定向 ----------
+ * v29 闪退根因（已实测定位）：libmodmgr 的 mm_fopen 在未命中时会兼底调
+ * fopen()/open()，那个调用经 interpose 又回到我们的 my_fopen → 互调无限递归。
+ * 修正：自己的钩子里加线程局部进入标志；已进入时直通真 libc（dlopen/dlsym，
+ * 与 libmodmgr 同一手法）；未命中时转给 libmodmgr 实体，虚拟 scripts.zip 不受影响。 */
+static __thread int g_in = 0;
+static int g_real_ok = 0;
+
+typedef int (*fn_open)(const char *, int, ...);
+typedef FILE *(*fn_fopen)(const char *, const char *);
+typedef int (*fn_stat)(const char *, struct stat *);
+typedef int (*fn_access)(const char *, int);
+static fn_open   p_real_open;
+static fn_fopen  p_real_fopen;
+static fn_stat   p_real_stat, p_real_lstat;
+static fn_access p_real_access;
+static void (*p_real_close)(int);
+
+static void cm_resolve_real(void)
+{
+    void *h = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY);
+    if (!h) h = dlopen(NULL, RTLD_LAZY);
+    if (!h) return;
+    p_real_open = (fn_open)dlsym(h, "open");
+    p_real_fopen = (fn_fopen)dlsym(h, "fopen");
+    p_real_stat = (fn_stat)dlsym(h, "stat");
+    p_real_lstat = (fn_stat)dlsym(h, "lstat");
+    p_real_access = (fn_access)dlsym(h, "access");
+    p_real_close = (void (*)(int))dlsym(h, "close");
+    /* 任何一个拿不到就关掉 open 级重定向，只留目录 4 条，绝不留下递归可能 */
+    if (p_real_open && p_real_fopen && p_real_stat && p_real_lstat && p_real_access && p_real_close)
+        g_real_ok = 1;
+}
+
+static int r_open(const char *p, int f, mode_t m)
+{ return p_real_open ? p_real_open(p, f, m) : mm_open_c(p, f, m); }
+static FILE *r_fopen(const char *p, const char *m)
+{ return p_real_fopen ? p_real_fopen(p, m) : mm_fopen_c(p, m); }
+static int r_stat(const char *p, struct stat *s)
+{ return p_real_stat ? p_real_stat(p, s) : mm_stat_c(p, s); }
+static int r_lstat(const char *p, struct stat *s)
+{ return p_real_lstat ? p_real_lstat(p, s) : mm_lstat_c(p, s); }
+static int r_access(const char *p, int m)
+{ return p_real_access ? p_real_access(p, m) : mm_access_c(p, m); }
+
 static char g_note[512];
 static int g_notes = 0;
 
@@ -300,51 +346,6 @@ static int cm_blocked(const char *path, int *err_out)
 /* ---- 1) open / fopen / stat / lstat / access */
 
 /* 0x4000 - 写/创建标志位(O_CREAT|O_WRONLY|O_RDWR = 0x203)直接透传 */
-/* ---------- v32：带递归保护的 open 级重定向 ----------
- * v29 闪退根因（已实测定位）：libmodmgr 的 mm_fopen 在未命中时会兼底调
- * fopen()/open()，那个调用经 interpose 又回到我们的 my_fopen → 互调无限递归。
- * 修正：自己的钩子里加线程局部进入标志；已进入时直通真 libc（dlopen/dlsym，
- * 与 libmodmgr 同一手法）；未命中时转给 libmodmgr 实体，虚拟 scripts.zip 不受影响。 */
-static __thread int g_in = 0;
-static int g_real_ok = 0;
-
-typedef int (*fn_open)(const char *, int, ...);
-typedef FILE *(*fn_fopen)(const char *, const char *);
-typedef int (*fn_stat)(const char *, struct stat *);
-typedef int (*fn_access)(const char *, int);
-static fn_open   p_real_open;
-static fn_fopen  p_real_fopen;
-static fn_stat   p_real_stat, p_real_lstat;
-static fn_access p_real_access;
-static void (*p_real_close)(int);
-
-static void cm_resolve_real(void)
-{
-    void *h = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY);
-    if (!h) h = dlopen(NULL, RTLD_LAZY);
-    if (!h) return;
-    p_real_open = (fn_open)dlsym(h, "open");
-    p_real_fopen = (fn_fopen)dlsym(h, "fopen");
-    p_real_stat = (fn_stat)dlsym(h, "stat");
-    p_real_lstat = (fn_stat)dlsym(h, "lstat");
-    p_real_access = (fn_access)dlsym(h, "access");
-    p_real_close = (void (*)(int))dlsym(h, "close");
-    /* 任何一个拿不到就关掉 open 级重定向，只留目录 4 条，绝不留下递归可能 */
-    if (p_real_open && p_real_fopen && p_real_stat && p_real_lstat && p_real_access && p_real_close)
-        g_real_ok = 1;
-}
-
-static int r_open(const char *p, int f, mode_t m)
-{ return p_real_open ? p_real_open(p, f, m) : mm_open_c(p, f, m); }
-static FILE *r_fopen(const char *p, const char *m)
-{ return p_real_fopen ? p_real_fopen(p, m) : mm_fopen_c(p, m); }
-static int r_stat(const char *p, struct stat *s)
-{ return p_real_stat ? p_real_stat(p, s) : mm_stat_c(p, s); }
-static int r_lstat(const char *p, struct stat *s)
-{ return p_real_lstat ? p_real_lstat(p, s) : mm_lstat_c(p, s); }
-static int r_access(const char *p, int m)
-{ return p_real_access ? p_real_access(p, m) : mm_access_c(p, m); }
-
 int my_open(const char *path, int flags, ...)
 {
     char buf[CM_REDIR_SIZE];
