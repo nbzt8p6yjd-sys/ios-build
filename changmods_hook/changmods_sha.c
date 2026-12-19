@@ -248,6 +248,39 @@ int cm_install_sha_hook(void)
 
 int cm_sha_status(void) { return g_status; }
 
+/* v20 收割模式用的紧凑快照（一行）：重点看 p32 / kmflg / vz / name
+ * 当原生夸克 daily_pass 装上真 sk 后，p32 会变成非编造值，name 应当命中包内
+ * 真实存在的分片，随后 vz>0 且 client_log 里 scripts.zip 变 successful。 */
+const char *cm_sha_brief(void)
+{
+    static char buf[512];
+    static const char hxv[] = "0123456789abcdef";
+    uintptr_t b = g_mm_base;
+    unsigned long long vz = 0, kflg = 0, pflg = 0;
+    char p32[65] = "-", km16[33] = "-", name[24] = "-";
+    const unsigned char *p, *k;
+    char *sl;
+    int i;
+
+    if (b) {
+        vz   = *(unsigned long long *)(b + MM_BSS_VZIP);
+        kflg = *(unsigned long long *)(b + MM_BSS_KEYFLG);
+        pflg = *(unsigned long long *)(b + MM_BSS_PASSFLG);
+        p = (const unsigned char *)(b + MM_BSS_PASS32);
+        k = (const unsigned char *)(b + MM_BSS_KEYMAT);
+        for (i = 0; i < 32; i++) { p32[i*2] = hxv[p[i]>>4]; p32[i*2+1] = hxv[p[i]&15]; }
+        for (i = 0; i < 16; i++) { km16[i*2] = hxv[k[i]>>4]; km16[i*2+1] = hxv[k[i]&15]; }
+        if (vpath_n) {
+            const char *last = vpath[vpath_n - 1];
+            sl = strrchr(last, '/');
+            snprintf(name, sizeof name, "%s", sl ? sl + 1 : last);
+        }
+    }
+    snprintf(buf, sizeof buf, "st=%d hits=%lu vz=%llu passflg=%llx p32=%s km16=%s.. kmflg=%llx name=%s",
+             g_status, g_hits, vz, pflg, p32, km16, kflg, name);
+    return buf;
+}
+
 const char *cm_sha_diag(void)
 {
     static char buf[3200];
