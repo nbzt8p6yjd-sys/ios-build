@@ -147,9 +147,7 @@ static void cm_log_write(const char *msg, size_t len)
 {
     int fd;
     if (!g_logpath[0] || len == 0) return;
-    /* 用真 libc open，不走我们自己的钩子（v32 起 open 也被接管了） */
-    fd = open(g_logpath, O_WRONLY | O_APPEND | O_CREAT, 0644)
-                     : open(g_logpath, O_WRONLY | O_APPEND | O_CREAT, 0644);
+    fd = open(g_logpath, O_WRONLY | O_APPEND | O_CREAT, 0644);
     if (fd < 0) return;
     if (write(fd, msg, len) < 0) { /* 忽略 */ }
     close(fd);
