@@ -1201,7 +1201,7 @@ static void dstm_path_diag(void) {
 static void dstm_write_marker(NSString *dir, NSString *idv, NSString *nm) {
     if (!dir.length || !idv.length) return;
     NSString *mf = [dir stringByAppendingPathComponent:@".dstm_mod.json"];
-    NSData *d = [NSJSONSerialization dataWithJSONObject:@{@"id": idv, @"name": (nm.length ?: idv)}
+    NSData *d = [NSJSONSerialization dataWithJSONObject:@{@"id": idv, @"name": (nm.length ? nm : idv)}
                                           options:0 error:nil];
     if (d) [d writeToFile:mf atomically:YES];
 }
