@@ -39,6 +39,19 @@ static volatile int g_cancel_download = 0;
 static NSObject *g_log_lock = nil;
 static NSString *g_token = nil;
 
+/* v17: CC_SHA256 槽补丁的自诊断（实现见 changmods_sha.c） */
+extern int cm_install_sha_hook(void);
+extern int cm_sha_status(void);
+extern const char *cm_sha_diag(void);
+static int g_sha_logged_status = -999;
+static void dstm_log(NSString *fmt, ...);   /* 前向声明，定义见下方 */
+
+static void dstm_log_sha(const char *tag) {
+    int st = cm_sha_status();
+    dstm_log(@"[sha] %s st=%d %s", tag, st, cm_sha_diag());
+    g_sha_logged_status = st;
+}
+
 /* ---------------- 日志：同步写进原生 modmgr.log ---------------- */
 static void dstm_log(NSString *fmt, ...) {
     va_list ap;
@@ -679,6 +692,16 @@ static void dstm_handle(id self, SEL _cmd, id msg) {
                 }
                 dstm_seed_v5_session(base);
                 dstm_reply(self, cb, @{});
+                /* v17: 启动后定期快照 sha 槽状态与 g_vzip_size，定位 scripts.zip skipped 的层级 */
+                if (cm_sha_status() != g_sha_logged_status) dstm_log_sha("pre-start");
+                else dstm_log(@"[sha] pre-start %s", cm_sha_diag());
+                for (int i = 0; i < 3; i++) {
+                    double after = (i == 0) ? 2.0 : (i == 1 ? 8.0 : 20.0);
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(after * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        dstm_log(@"[sha] start+%.0fs %s", after, cm_sha_diag());
+                    });
+                }
                 ((void (*)(void))(base + 0xa4804UL))();
                 return;
             }
@@ -804,11 +827,16 @@ static void dstm_install(void) {
     if (!s) dstm_log(@"webView:startURLSchemeTask: NOT FOUND");
     dstm_patch_start_gate();
     /* 只 patch libmodmgr 内 _CC_SHA256 的 __la_symbol_ptr 槽，纠正 __text 自检哈希 */
-    extern void cm_install_sha_hook(void);
     cm_install_sha_hook();
+    if (cm_sha_status() != g_sha_logged_status) dstm_log_sha("install@vc");
 }
 
 static void dstm_try_install(void) {
+    /* 轮询期间顺便重试槽补丁（ctor 时若镜像/槽未就绪也能补上） */
+    if (cm_sha_status() != 4) {
+        cm_install_sha_hook();
+        if (cm_sha_status() != g_sha_logged_status) dstm_log_sha("retry");
+    }
     if (objc_getClass("_SDLHostLayerViewController")) { dstm_install(); return; }
     if (++g_install_tries < 100) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
@@ -820,5 +848,8 @@ static void dstm_try_install(void) {
 
 __attribute__((constructor)) static void dstm_hook_ctor(void) {
     dstm_log(@"cloud hook ctor, base=%@", kBase);
+    /* v17: 镜像已全部映射，立刻先打一次槽，别等 _SDLHostLayerViewController 出现，
+     * 以免 libmodmgr 在 ctor 阶段就把虚拟 zip 算完并缓存。 */
+    dstm_log_sha("ctor");
     dispatch_async(dispatch_get_main_queue(), ^{ dstm_try_install(); });
 }
