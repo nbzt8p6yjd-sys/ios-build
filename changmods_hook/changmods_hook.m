@@ -23,6 +23,11 @@
 #import <string.h>
 #import <sys/stat.h>
 #import <unistd.h>
+#import <sys/mman.h>
+#import <mach/mach.h>
+#import <mach/vm_map.h>
+#import <mach-o/dyld.h>
+#import <libkern/OSCacheControl.h>
 
 static NSString *const kBase = @"http://116.62.42.84";
 static NSString *const kNick = @"云用户";
@@ -275,8 +280,13 @@ static void dstm_auth_sync(id self, id cb, NSDictionary *msg) {
             g_catalog_count = cnt;
             dstm_log(@"auth_sync PASSED user=%@ pass_date=%@ ticket=%@ sync_count=%@ catalog=%ld",
                      user, day, ticket, j[@"sync_count"] ?: @0, (long)g_catalog_count);
-            out = @{@"ok": @YES, @"logged": @YES, @"pass_ok": @YES, @"pass_date": day,
-                    @"nick": user, @"ticket": ticket, @"catalog_count": @(g_catalog_count)};
+            {
+                NSMutableDictionary *om = [NSMutableDictionary dictionaryWithDictionary:@{
+                    @"ok": @YES, @"logged": @YES, @"pass_ok": @YES, @"pass_date": day,
+                    @"nick": user, @"ticket": ticket, @"catalog_count": @(g_catalog_count)}];
+                if (j[@"ui_version"]) om[@"ui_version"] = j[@"ui_version"];
+                out = om;
+            }
         } else {
             NSString *em = (j && [j[@"error"] isKindOfClass:[NSString class]]) ? j[@"error"] : nil;
             if (!em.length) em = (status == 401 || status == 403) ? @"请先登录云账号" : [NSString stringWithFormat:@"云服务器验证失败(%ld)", (long)status];
@@ -430,6 +440,7 @@ static void dstm_check_updates(id self, id cb) {
             if ([j[@"ticket"] isKindOfClass:[NSString class]]) out[@"sync_ticket"] = j[@"ticket"];
             if ([j[@"pass_date"] isKindOfClass:[NSString class]]) out[@"sync_date"] = j[@"pass_date"];
             if ([j[@"sync_count"] isKindOfClass:[NSNumber class]]) out[@"sync_count"] = j[@"sync_count"];
+            if (j[@"ui_version"]) out[@"ui_version"] = j[@"ui_version"];
             dstm_log(@"check_updates sync ticket=%@ date=%@ count=%@",
                      j[@"ticket"] ?: @"", j[@"pass_date"] ?: @"", j[@"sync_count"] ?: @0);
         } else {
@@ -513,6 +524,48 @@ static void dstm_start_scheme(id self, SEL _cmd, id webView, id task) {
     if (g_orig_scheme) ((void (*)(id, SEL, id, id))g_orig_scheme)(self, _cmd, webView, task);
 }
 
+/* ---------------- 运行时绕过原生 "hardened gate" 启动检查 ----------------
+ * libmodmgr 的启动函数（镜像偏移 0x39024）在真正挂载模组/进入游戏前检查
+ * pass(每日票据) / dis(禁用文案) / tok / pair 四个条件，不满足就返回
+ * "start blocked by hardened gate"，UI 便弹“请先同步”。
+ * 原生票据由夸克流程签发，我们走云服务器后该状态永远不成立，因此在进程内
+ * 把这四条跳去 blocked 指令 NOP 掉（只改内存代码页，不改磁盘文件）：
+ *   0x39140 cbz  w21, blocked
+ *   0x39144 cbnz x22, blocked
+ *   0x39148 cbz  w23, blocked
+ *   0x3914c cbz  w0,  blocked
+ */
+static void dstm_patch_start_gate(void) {
+    static int patched = 0;
+    if (patched) return;
+    uintptr_t base = 0;
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char *nm = _dyld_get_image_name(i);
+        if (nm && strstr(nm, "libmodmgr.dylib")) {
+            base = (uintptr_t)_dyld_get_image_header(i);
+            break;
+        }
+    }
+    if (!base) { dstm_log(@"start-gate: libmodmgr image NOT FOUND"); return; }
+    uintptr_t addr = base + 0x39140UL;
+    uint32_t *p = (uint32_t *)addr;
+    if (p[0] == 0xD503201Fu) { dstm_log(@"start-gate: already patched"); patched = 1; return; }
+    uintptr_t pg = addr & ~(uintptr_t)0x3FFF;
+    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)pg, 0x4000, 0,
+                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    if (kr != KERN_SUCCESS) {
+        int mp = mprotect((void *)pg, 0x4000, PROT_READ | PROT_WRITE | PROT_EXEC);
+        dstm_log(@"start-gate: vm_protect kr=%d, mprotect=%d", (int)kr, mp);
+        if (mp != 0) { dstm_log(@"start-gate PATCH FAILED (no writable code page)"); return; }
+    }
+    uint32_t o0 = p[0], o1 = p[1], o2 = p[2], o3 = p[3];
+    p[0] = 0xD503201Fu; p[1] = 0xD503201Fu; p[2] = 0xD503201Fu; p[3] = 0xD503201Fu;
+    sys_icache_invalidate((void *)p, 16);
+    vm_protect(mach_task_self(), (vm_address_t)pg, 0x4000, 0, VM_PROT_READ | VM_PROT_EXECUTE);
+    patched = 1;
+    dstm_log(@"start-gate PATCHED at %p (was %08x %08x %08x %08x -> NOP)", (void *)p, o0, o1, o2, o3);
+}
+
 /* ---------------- 安装 hook ---------------- */
 static int g_install_tries = 0;
 static void dstm_install(void) {
@@ -530,6 +583,7 @@ static void dstm_install(void) {
     }
     if (!m) dstm_log(@"handle: NOT FOUND");
     if (!s) dstm_log(@"webView:startURLSchemeTask: NOT FOUND");
+    dstm_patch_start_gate();
 }
 
 static void dstm_try_install(void) {
