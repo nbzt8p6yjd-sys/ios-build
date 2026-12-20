@@ -457,7 +457,30 @@ static int dstm_align_installed(NSDictionary *mj) {
 
 /* v45：从已落盘的 mods/.dstm_cloud_manifest.json 读 items 再对齐一遍
  * （auth_sync 那会儿还没下载，所以 v44 的对齐是 0 个；下载完成 / 启动前必须再对齐一次）。 */
+/* v46：把已装模组号写成扫描器名单 lua。
+ * 离线证据（_probe_orig_scan.py）：扫描器读 ../mods/chang_mods.lua 与 ../mods/mods.lua
+ * 的 return 表当候选名单，再对每个号 kleifileexists(modinfo.lua) 判存在。
+ * fastfs root = Documents/mods，落盘实体文件即可被索引命中。 */
+static void dstm_write_modlist_lua(void) {
+    NSArray *local = dstm_local_mod_dirs();
+    NSMutableString *arr = [NSMutableString string];
+    for (NSString *d in local) {
+        if (![d isKindOfClass:[NSString class]]) continue;
+        if (![d hasPrefix:@"workshop-"]) continue;
+        if (arr.length) [arr appendString:@","];
+        [arr appendFormat:@"'%@'", d];
+    }
+    NSString *body = [NSString stringWithFormat:@"return {%@}\n", arr];
+    NSString *root = dstm_mods_root();
+    for (NSString *fn in @[@"chang_mods.lua", @"mods.lua"]) {
+        NSString *p = [root stringByAppendingPathComponent:fn];
+        [body writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+    dstm_log(@"v46 名单 lua 已写入: %@", body);
+}
+
 static int dstm_align_from_disk(void) {
+    dstm_write_modlist_lua();
     NSString *mp = [dstm_mods_root() stringByAppendingPathComponent:@".dstm_cloud_manifest.json"];
     NSData *d = [NSData dataWithContentsOfFile:mp];
     if (!d) { dstm_log(@"对齐: 找不到 .dstm_cloud_manifest.json"); return -1; }
