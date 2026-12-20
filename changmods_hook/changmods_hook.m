@@ -78,6 +78,7 @@ static int dstm_dat_magic_ok(NSString *path);
 static NSString *dstm_stage_dir(void);
 static void dstm_fetch_native_manifest(void);
 static void dstm_fetch_manifest_cache(void);
+static void dstm_native_doimport(NSString *datPath);
 static void dstm_try_bundle_mods(const char *tag);
 
 static void dstm_log_sha(const char *tag) {
@@ -943,31 +944,59 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
                 [fm removeItemAtPath:tmpZip error:nil];
                 continue;
             }
-            /* v36：本地完成原版那一步——把 .dat 解密成内层 zip、解到 mods/<workshop-x>、
-             * 删除 .dat、写 .modmgr/library.json。v33~v35 指望原生 import 来做这件事，
-             * 但真机证明 import 是"从文件App导入"的入口（会弹系统文件管理器），
-             * 且在我们这里从未产出 import begin / 已导入 / library.json。 */
+            /* v40：不再自己解包 —— 把 .dat 放回原版的位置 .modmgr/qk_dl/<stem>.dat，
+             * 然后直接调原生 doImport（libmodmgr+0x62820，签名 (path, scoped, local)）。
+             * 原版日志的完整链：doImport … scoped=0 local=1 → import begin … dir=0 →
+             * pure mod dat unwrapped → import workshop-x ok=1 已导入 → import done installed=1
+             * → mod_adapt import（生成 chang_adapt.lua）→ ktex import（贴图转码）。
+             * v37~v39 用 dstm_dat_unpack + dstm_zip_extract 自己替代了这一段，结果 mod_adapt /
+             * ktex / 名字对齐从来没跑过（v39 日志里 mod_adapt 只有 auto mods=0）。
+             * v35 的教训：JS 层的 "import" 命令会弹系统文件选择器 —— 所以这里走内部函数。 */
             NSDictionary *fi = [fm attributesOfItemAtPath:tmpZip error:nil];
             long long dsize = fi ? [fi fileSize] : 0;
             NSString *stem = (zs.length ? zs : usedId);
-            NSString *inner = [NSTemporaryDirectory() stringByAppendingPathComponent:@"dstm_mod_inner.zip"];
-            [fm removeItemAtPath:inner error:nil];
-            if (!dstm_dat_unpack(tmpZip, inner)) {
-                [badNames addObject:[NSString stringWithFormat:@"解包「%@」失败：DSTMMOD1 解密不通过", nm]];
-                dstm_log(@"lib_download UNPACK FAIL %@ (%lld bytes)", nm, dsize);
+            NSString *docsDir = [modsRoot stringByDeletingLastPathComponent];
+            NSString *qkdl = [docsDir stringByAppendingPathComponent:@".modmgr/qk_dl"];
+            [fm createDirectoryAtPath:qkdl withIntermediateDirectories:YES attributes:nil error:nil];
+            NSString *datFile = [qkdl stringByAppendingPathComponent:[stem stringByAppendingString:@".dat"]];
+            [fm removeItemAtPath:datFile error:nil];
+            NSError *mvErr = nil;
+            BOOL moved = [fm moveItemAtPath:tmpZip toPath:datFile error:&mvErr];
+            if (!moved) {
+                [fm copyItemAtPath:tmpZip toPath:datFile error:nil];
+                moved = [fm fileExistsAtPath:datFile];
+            }
+            if (!moved) {
+                [badNames addObject:[NSString stringWithFormat:@"落盘「%@」失败", nm]];
+                dstm_log(@"lib_download SAVE FAIL %@: %@", nm, mvErr ? mvErr.localizedDescription : @"?");
                 [fm removeItemAtPath:tmpZip error:nil];
                 continue;
             }
             for (NSString *suf in @[@"", @".disabled", @".off"]) {
                 [fm removeItemAtPath:[dest stringByAppendingString:suf] error:nil];
             }
-            int rc = dstm_zip_extract([inner fileSystemRepresentation], [dest fileSystemRepresentation]);
-            [fm removeItemAtPath:inner error:nil];
+            dstm_native_doimport(datFile);
             [fm removeItemAtPath:tmpZip error:nil];
-            dstm_log(@"lib_download %@ -> %@ rc=%d (dat=%lld)", nm, dirName, rc, dsize);
+            int rc = [fm fileExistsAtPath:dest] ? 1 : 0;
+            dstm_log(@"lib_download %@ -> %@ 原生doImport=%d (dat=%lld)", nm, dirName, rc, dsize);
             if (rc <= 0) {
-                [badNames addObject:[NSString stringWithFormat:@"解压「%@」失败(rc=%d)", nm, rc]];
-                continue;
+                /* 原生没产出目标目录：退回 v37 自解包，至少把模组装进去 */
+                NSString *inner = [NSTemporaryDirectory() stringByAppendingPathComponent:@"dstm_mod_inner.zip"];
+                [fm removeItemAtPath:inner error:nil];
+                if (!dstm_dat_unpack(datFile, inner)) {
+                    [badNames addObject:[NSString stringWithFormat:@"解包「%@」失败：DSTMMOD1 解密不通过", nm]];
+                    dstm_log(@"lib_download UNPACK FAIL %@ (%lld bytes)", nm, dsize);
+                    [fm removeItemAtPath:datFile error:nil];
+                    continue;
+                }
+                rc = dstm_zip_extract([inner fileSystemRepresentation], [dest fileSystemRepresentation]);
+                [fm removeItemAtPath:inner error:nil];
+                [fm removeItemAtPath:datFile error:nil];
+                dstm_log(@"lib_download 回退自解包 %@ -> %@ rc=%d", nm, dirName, rc);
+                if (rc <= 0) {
+                    [badNames addObject:[NSString stringWithFormat:@"解压「%@」失败(rc=%d)", nm, rc]];
+                    continue;
+                }
             }
             dstm_fix_single_root(dest);
             dstm_write_marker(dest, (usedId.length ? usedId : md), nm);
@@ -1065,6 +1094,21 @@ static uintptr_t dstm_libmodmgr_base(void) {
         }
     }
     return 0;
+}
+
+/* v40：原生 doImport —— libmodmgr+0x62820，签名 (NSString *path, int scoped, int local)。
+ * 取证：该函数体内直接引用 cfstring "doImport %@ scoped=%d local=%d"（0x901ea5）、
+ * "mod_adapt import %@ rc=%d …"（0x901fef）、"ktex import %@ rc=%d …"（0x902069）；
+ * 原版 lib_download 拿到 .dat 后正是以 (path, 0, 1) 调它（原版日志同参数组合）。
+ * 走内部函数而不是 JS 层 "import" 命令：后者会弹系统文件选择器（v35 复现过）。 */
+static void dstm_native_doimport(NSString *datPath) {
+    uintptr_t base = dstm_libmodmgr_base();
+    if (!base) { dstm_log(@"v40 doImport: libmodmgr base NOT FOUND"); return; }
+    void (*fn)(NSString *, int, int) =
+        (void (*)(NSString *, int, int))(void *)(base + 0x62820UL);
+    dstm_log(@"v40 doImport -> %@", [datPath lastPathComponent]);
+    fn(datPath, 0, 1);
+    dstm_log(@"v40 doImport 返回");
 }
 
 static void dstm_seed_v5_session(uintptr_t base) {
