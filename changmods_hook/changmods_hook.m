@@ -947,6 +947,7 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSMutableArray *okNames = [NSMutableArray array];
+        NSMutableArray *okResults = [NSMutableArray array];
         NSMutableArray *badNames = [NSMutableArray array];
         NSUInteger idx = 0;
         NSFileManager *fm = [NSFileManager defaultManager];
@@ -1075,6 +1076,10 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
             NSString *muid = dstm_manifest_uid(md, nm, stem);
             dstm_library_add(dirName, nm, md, (muid.length ? muid : um), nil);
             [okNames addObject:nm];
+            /* v50: 结果里补 id/mid/name —— UI import_end 用 nameById.get(x.id)||x.name 显示名字，
+               之前只给 title，成功弹窗里每个模组名字都是空的（只剩 （已安装））。 */
+            [okResults addObject:@{@"ok": @YES, @"id": dirName, @"mid": dirName,
+                                   @"name": nm, @"title": nm, @"msg": @"已安装"}];
             double doneFrac = total ? ((double)idx / (double)total) : 1.0;
             if (doneFrac > 0.98) doneFrac = 0.98;
             dstm_js_event(self, @"progress", @{@"frac": @(doneFrac),
@@ -1083,10 +1088,7 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
         [fm removeItemAtPath:tmpZip error:nil];
         if (okNames.count) dstm_refresh_modsettings();
 
-        NSMutableArray *results = [NSMutableArray array];
-        for (NSString *nm in okNames) {
-            [results addObject:@{@"ok": @YES, @"title": nm, @"msg": @"已安装"}];
-        }
+        NSMutableArray *results = [okResults mutableCopy];
         NSArray *errors = [badNames copy];
         dstm_js_event(self, @"import_end", @{@"results": results, @"errors": errors});
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1271,15 +1273,34 @@ static void dstm_controlled_room_mods(id self, id cb, NSDictionary *m) {
 
         NSCharacterSet *sep = [NSCharacterSet characterSetWithCharactersInString:@";,\n\r \t"];
         NSMutableArray *ids = [NSMutableArray array];
+        NSMutableDictionary *tagByWs = [NSMutableDictionary dictionary];
         for (NSString *raw in [spec componentsSeparatedByCharactersInSet:sep]) {
-            NSString *w = dstm_ws_of(raw);
-            if (w && ![ids containsObject:w]) [ids addObject:w];
+            NSString *body = raw, *tag = @"";
+            NSRange atr = [raw rangeOfString:@"@"];
+            if (atr.location != NSNotFound) {
+                body = [raw substringToIndex:atr.location];
+                tag = [[raw substringFromIndex:atr.location + 1]
+                       stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            }
+            NSString *w = dstm_ws_of(body);
+            if (!w) w = dstm_ws_of(raw);
+            if (w && ![ids containsObject:w]) {
+                [ids addObject:w];
+                if (tag.length) tagByWs[w] = tag;
+            }
         }
         NSArray *localDirs = dstm_local_mod_dirs();
         NSMutableArray *outItems = [NSMutableArray array];
         NSInteger resolved = 0;
         for (NSString *ws in ids) {
             NSString *hitName = nil, *hitVer = nil, *hitStem = nil, *hitSize = nil;
+            NSString *wantTag = tagByWs[ws] ?: @"";
+            /* v50: 同一工坊号可能有多个云端条目（workshop-3322803908 = 云霄国度 / 云霄国度-五穿，
+               两个包同 id 不同版本）。spec 的 "@五穿" 标记决定该房间要哪个变体 ——
+               以前无脑取第一条，五穿房补齐时下成了普通版「云霄国度」：它加载报
+               MergeTable 错误被引擎 Disabling，进房时服务器又要 1.0.50-mobile.18-ia19 五穿版
+               → “缺少服务器要求的模组” 卡死在连接（v49 真机日志实证）。
+               现在：有标记就优先选名字/文件 stem 带该标记的条目，没标记才用第一条。 */
             for (id mo in mods) {
                 if (![mo isKindOfClass:[NSDictionary class]]) continue;
                 NSString *mn = [mo[@"name"] isKindOfClass:[NSString class]] ? mo[@"name"] : @"";
@@ -1287,11 +1308,24 @@ static void dstm_controlled_room_mods(id self, id cb, NSDictionary *m) {
                 NSString *mu = [mo[@"u"] isKindOfClass:[NSString class]] ? mo[@"u"] : @"";
                 if (!mi.length) continue;
                 if (![dstm_dir_name(mn, mi, mu, mi) isEqualToString:ws]) continue;
-                hitName = mn.length ? mn : ws;
-                hitStem = mi;
-                hitVer = [mo[@"ver"] isKindOfClass:[NSString class]] ? mo[@"ver"] : @"";
-                hitSize = [mo[@"size"] description];
-                break;
+                NSString *mv = [mo[@"mid"] isKindOfClass:[NSString class]] ? mo[@"mid"] : @"";
+                BOOL tagOk = (!wantTag.length)
+                    || ([mn rangeOfString:wantTag].location != NSNotFound)
+                    || ([mi rangeOfString:wantTag].location != NSNotFound)
+                    || ([mv rangeOfString:wantTag].location != NSNotFound);
+                if (!hitName) {
+                    hitName = mn.length ? mn : ws;
+                    hitStem = mi;
+                    hitVer = [mo[@"ver"] isKindOfClass:[NSString class]] ? mo[@"ver"] : @"";
+                    hitSize = [mo[@"size"] description];
+                }
+                if (tagOk) {
+                    hitName = mn.length ? mn : ws;
+                    hitStem = mi;
+                    hitVer = [mo[@"ver"] isKindOfClass:[NSString class]] ? mo[@"ver"] : @"";
+                    hitSize = [mo[@"size"] description];
+                    break;
+                }
             }
             NSMutableDictionary *row = [NSMutableDictionary dictionary];
             row[@"mid"] = ws;
