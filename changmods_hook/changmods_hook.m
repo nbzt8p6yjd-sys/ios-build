@@ -78,7 +78,7 @@ static int dstm_dat_magic_ok(NSString *path);
 static NSString *dstm_stage_dir(void);
 static void dstm_fetch_native_manifest(void);
 static void dstm_fetch_manifest_cache(void);
-static void dstm_native_doimport(NSString *datPath);
+static void dstm_native_doimport(NSArray *datPaths);
 static void dstm_try_bundle_mods(const char *tag);
 
 static void dstm_log_sha(const char *tag) {
@@ -975,7 +975,7 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
             for (NSString *suf in @[@"", @".disabled", @".off"]) {
                 [fm removeItemAtPath:[dest stringByAppendingString:suf] error:nil];
             }
-            dstm_native_doimport(datFile);
+            dstm_native_doimport(@[datFile]);
             [fm removeItemAtPath:tmpZip error:nil];
             int rc = [fm fileExistsAtPath:dest] ? 1 : 0;
             dstm_log(@"lib_download %@ -> %@ 原生doImport=%d (dat=%lld)", nm, dirName, rc, dsize);
@@ -1096,19 +1096,28 @@ static uintptr_t dstm_libmodmgr_base(void) {
     return 0;
 }
 
-/* v40：原生 doImport —— libmodmgr+0x62820，签名 (NSString *path, int scoped, int local)。
- * 取证：该函数体内直接引用 cfstring "doImport %@ scoped=%d local=%d"（0x901ea5）、
- * "mod_adapt import %@ rc=%d …"（0x901fef）、"ktex import %@ rc=%d …"（0x902069）；
- * 原版 lib_download 拿到 .dat 后正是以 (path, 0, 1) 调它（原版日志同参数组合）。
+/* v41：原生 doImport —— libmodmgr+0x62820，签名 (NSArray *paths, int scoped, int local)。
+ * v40 传 NSString 直接崩：该函数入口对 x0 做 for-in 枚举
+ * （-[NSPathStore2 countByEnumeratingWithState:objects:count:] unrecognized selector）。
+ * 对照 _SDLHostLayerViewController::runImport:(0x10198)：它把收到的数组 x19 捕获进 block
+ * (0x10310)，block 里 ldr x0,[x0,#0x20] → sub_62820(x0, 0, 1) —— 第一参是数组。
+ * 这个数组就是 runImport: 的入参（documentPicker 那边 url.path 组出来的字符串数组）。
+ * 函数体内引用 cfstring "doImport %@ scoped=%d local=%d"（0x901ea5）、
+ * "mod_adapt import %@ rc=%d …"（0x901fef）、"ktex import %@ rc=%d …"（0x902069）。
  * 走内部函数而不是 JS 层 "import" 命令：后者会弹系统文件选择器（v35 复现过）。 */
-static void dstm_native_doimport(NSString *datPath) {
+static void dstm_native_doimport(NSArray *datPaths) {
     uintptr_t base = dstm_libmodmgr_base();
-    if (!base) { dstm_log(@"v40 doImport: libmodmgr base NOT FOUND"); return; }
-    void (*fn)(NSString *, int, int) =
-        (void (*)(NSString *, int, int))(void *)(base + 0x62820UL);
-    dstm_log(@"v40 doImport -> %@", [datPath lastPathComponent]);
-    fn(datPath, 0, 1);
-    dstm_log(@"v40 doImport 返回");
+    if (!base) { dstm_log(@"v41 doImport: libmodmgr base NOT FOUND"); return; }
+    void (*fn)(NSArray *, int, int) =
+        (void (*)(NSArray *, int, int))(void *)(base + 0x62820UL);
+    dstm_log(@"v41 doImport -> %@", datPaths.lastObject);
+    @try {
+        fn(datPaths, 0, 1);
+    } @catch (NSException *e) {
+        /* v40 就是这么崩的（NSString 被当数组枚举）。包起来：失败只写日志，不带崩 App。 */
+        dstm_log(@"v41 doImport EXCEPTION %@: %@", e.name, e.reason);
+    }
+    dstm_log(@"v41 doImport 返回");
 }
 
 static void dstm_seed_v5_session(uintptr_t base) {
