@@ -1,0 +1,46 @@
+name: fetch-dst-765779
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/fetch-dst-765779.yml'
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Pull image layers from Docker Hub
+        run: |
+          set -e
+          TOK=$(curl -sf "https://auth.docker.io/token?service=registry.docker.io&scope=repository:superjump22/dontstarvetogether:pull" | jq -r .token)
+          echo "tok len ${#TOK}"
+          curl -sf -H "Authorization: Bearer $TOK" -H "Accept: application/vnd.oci.image.index.v1+json" \
+            "https://registry-1.docker.io/v2/superjump22/dontstarvetogether/manifests/public-765779" -o index.json
+          jq -r '.manifests[] | "\(.platform.architecture)/\(.platform.os) \(.digest)"' index.json
+          DG=$(jq -r '.manifests[] | select(.platform.architecture=="amd64" and .platform.os=="linux") | .digest' index.json)
+          curl -sf -H "Authorization: Bearer $TOK" -H "Accept: application/vnd.oci.image.manifest.v1+json" \
+            "https://registry-1.docker.io/v2/superjump22/dontstarvetogether/manifests/$DG" -o manifest.json
+          jq -r '.layers[] | "\(.size) \(.digest)"' manifest.json
+          mkdir -p rootfs
+          for d in $(jq -r '.layers[].digest' manifest.json); do
+            curl -sfL -H "Authorization: Bearer $TOK" "https://registry-1.docker.io/v2/superjump22/dontstarvetogether/blobs/$d" -o layer.tgz
+            ls -l layer.tgz
+            tar -xzf layer.tgz -C rootfs || tar -xf layer.tgz -C rootfs
+            rm -f layer.tgz
+          done
+          echo "=== extracted ==="
+          ls rootfs
+          echo "version.txt: $(cat rootfs/home/steam/dst/game/version.txt 2>/dev/null)"
+          du -sh rootfs/home/steam/dst/game 2>/dev/null || true
+      - name: Pack game dir
+        run: |
+          cd rootfs/home/steam/dst/game
+          tar -czf /tmp/dst765779.tar.gz .
+          ls -lh /tmp/dst765779.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dst765779-game
+          path: /tmp/dst765779.tar.gz
+          compression-level: 0
