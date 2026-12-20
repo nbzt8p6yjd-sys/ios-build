@@ -76,3 +76,7 @@ ls -lh ChangMods.dylib
 #   清掉用户设备上遗留的 dstm_scripts_dump.zip；修 manifest_cache 任务没 resume
 #   导致 Library/modmgr/manifest_cache.json 从未写出；library.json 键集对齐原版
 #   （中文名 / 12 位 uid / workshop-号，不再写 ws-… stem 那一把）。
+# v44：auth_sync 全流程补 auth_progress 事件（UI 的「每日清单识别」进度弹窗，
+#   UI 本来就有 auth_progress handler，我们一直没发）；成功后跑一遍
+#   dstm_align_installed：把本地已装 workshop 目录与今日云端清单对上号，
+#   library.json 写三键（中文名 / 12位uid / workshop-号）。
