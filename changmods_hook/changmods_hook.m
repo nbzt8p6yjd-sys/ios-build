@@ -870,10 +870,20 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
                  * 原生 import 会解 .dat、建 mods/workshop-x/、写 .modmgr/library.json，
                  * 并触发 mod_adapt / ktex —— 这条链我们此前从未真正跑起来。 */
                 if (stagedList.count && g_orig_handle) {
+                    /* v35 修正（v34 真机 import begin=0 的直接原因）：
+                     *   1) v34 只传了 cmd，把 UI 原始参数全丢了；
+                     *   2) v34 在全局队列里直接调原生 handle: —— 原生导入是
+                     *      WebView/主线程流程，子线程调用会静默不执行。
+                     * 现在：保留原始参数 + 去掉本次 cb + 回主线程调用。 */
                     NSMutableDictionary *m2 = [NSMutableDictionary dictionary];
+                    if ([msg isKindOfClass:[NSDictionary class]]) [m2 addEntriesFromDictionary:msg];
+                    [m2 removeObjectForKey:@"cb"];
                     m2[@"cmd"] = @"import";
-                    ((void (*)(id, SEL, id))g_orig_handle)(self, sel_registerName("handle:"), m2);
-                    dstm_log(@"lib_download 已转交原生 import（%lu 个 .dat）",
+                    UIViewController *vc = self;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        ((void (*)(id, SEL, id))g_orig_handle)(vc, sel_registerName("handle:"), m2);
+                    });
+                    dstm_log(@"lib_download 已转交原生 import（%lu 个 .dat，主线程）",
                              (unsigned long)stagedList.count);
                 }
             }
