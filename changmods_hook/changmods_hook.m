@@ -34,7 +34,7 @@
 #import <mach-o/dyld.h>
 #import <libkern/OSCacheControl.h>
 
-static NSString *const kBase = @"http://116.62.42.84";
+static NSString *const kBase = @"http://47.122.115.99";
 static NSString *const kNick = @"云用户";
 
 static IMP g_orig_handle = NULL;
@@ -1725,13 +1725,21 @@ static void dstm_try_bundle_mods(const char *tag) {
 /* v39：把原生清单明文落到原版同一个位置 Library/modmgr/manifest_cache.json。
  * 原版那个“识别每日清单”的长弹窗读的就是它；我们接管 auth_sync 后从来没写过。 */
 static void dstm_fetch_manifest_cache(void) {
-    /* 同一份缓存 6 小时内不重拉（check_updates 很频繁） */
+    /* v62：改成「同一北京日期内」不重拉（原来按 6 小时算：跨零点后 6 小时内仍拿昨天的缓存） */
     NSString *mm0 = [[NSHomeDirectory() stringByAppendingPathComponent:@"Library/modmgr"] stringByStandardizingPath];
     NSString *fp0 = [mm0 stringByAppendingPathComponent:@"manifest_cache.json"];
     NSDictionary *ex = [[NSFileManager defaultManager] attributesOfItemAtPath:fp0 error:nil];
     NSDate *mt = [ex[NSFileModificationDate] isKindOfClass:[NSDate class]] ? ex[NSFileModificationDate] : nil;
-    if (mt && ([NSDate date].timeIntervalSince1970 - mt.timeIntervalSince1970) < 6 * 3600) {
-        dstm_log(@"manifest_cache \u4ecd\u662f 6h \u5185\u7684\u65b0\u9c9c\u526f\u672c\uff0c\u8df3\u8fc7\u91cd\u62c9");
+    NSString *mcToday = dstm_day_cn();
+    NSString *mcMtDay = nil;
+    if (mt) {
+        NSDateFormatter *mcDf = [[NSDateFormatter alloc] init];
+        mcDf.dateFormat = @"yyyy-MM-dd";
+        mcDf.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:8 * 3600];
+        mcMtDay = [mcDf stringFromDate:mt];
+    }
+    if (mt && [mcMtDay isEqualToString:mcToday]) {
+        dstm_log(@"manifest_cache 已是今日(%@)的副本，跳过重拉", mcToday);
         return;
     }
     NSString *url = [NSString stringWithFormat:@"%@/api/game_manifest.json%@", kBase, dstm_tok_query()];
@@ -2379,7 +2387,7 @@ static NSString *dstm_offline_page(void) {
         @"<button class='btn' id='b-login'>登 录</button>"
         @"</div></div><script>"
         @"document.getElementById('b-login').onclick=function(){location.reload();};"
-        @"setInterval(function(){try{fetch('http://116.62.42.84/ui.html?_='+Date.now(),{cache:'no-store'}).then(function(r){return r.text();}).then(function(t){"
+        @"setInterval(function(){try{fetch('http://47.122.115.99/ui.html?_='+Date.now(),{cache:'no-store'}).then(function(r){return r.text();}).then(function(t){"
         @"if(t&&t.length>1024&&(t.indexOf('<html')>=0||t.indexOf('<!DOCTYPE')>=0||t.indexOf('<!doctype')>=0))location.reload();}).catch(function(){});}catch(e){}},5000);"
         @"</script></body></html>";
     });
