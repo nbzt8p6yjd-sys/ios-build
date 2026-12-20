@@ -732,6 +732,83 @@ static int dstm_is_disabled_dir(NSString *dir) {
 
 /* 启动前把 mods 目录的真实样子打出来，免得下次还要靠猜 */
 
+/* v36：原版安装那一步的本地实现。容器格式已在工作区 121/121 个原版 .dat 上实测通过：
+ *   [B1 16][B2 16][AES-256-CBC(PKCS7) = "DSTMMOD1" + u32le(zip长度) + zip][HMAC 32]
+ *   derived=HMAC(kdf64,"dstm-modpack-v2.1"); mac1=HMAC(derived,"dstm2026");
+ *   encKey=SHA256(mac1||B1||"enc"); IV=B2
+ * 全程 CCCryptorUpdate 流式，373MB 模组也不会整体进内存（v21 曾因 OOM 失败）。
+ * 原版行为参照：导入后 mods/workshop-x/ 出现、.modmgr 只剩 library.json（无残留 .dat）。 */
+static int dstm_dat_unpack(NSString *dat, NSString *zipOut) {
+    FILE *f = fopen([dat fileSystemRepresentation], "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    long long fsz = ftell(f);
+    if (fsz < 128) { fclose(f); return 0; }
+    fseek(f, 0, SEEK_SET);
+    unsigned char hdr[48];
+    if (fread(hdr, 1, 48, f) != 48) { fclose(f); return 0; }
+    unsigned char derived[32], mac1[32], cat[64], enc[32];
+    CCHmac(kCCHmacAlgSHA256, kDstmKdf, sizeof kDstmKdf, "dstm-modpack-v2.1", 17, derived);
+    CCHmac(kCCHmacAlgSHA256, derived, 32, "dstm2026", 8, mac1);
+    memcpy(cat, mac1, 32); memcpy(cat + 32, hdr, 16); memcpy(cat + 48, "enc", 3);
+    CC_SHA256(cat, 51, enc);
+    CCCryptorRef cr = NULL;
+    if (CCCryptorCreate(kCCDecrypt, kCCAlgorithmAES, 0, enc, 32, hdr + 16, &cr) != kCCSuccess) { fclose(f); return 0; }
+    FILE *o = fopen([zipOut fileSystemRepresentation], "wb");
+    if (!o) { CCCryptorRelease(cr); fclose(f); return 0; }
+    unsigned char in[131072], out[131104];
+    long long left = fsz - 32 - 32, written = 0, skip = 12;
+    size_t moved = 0;
+    unsigned int zlen = 0;
+    int seen = 0;
+    while (left > 0) {
+        size_t want = (size_t)(left > (long long)sizeof(in) ? (long long)sizeof(in) : left);
+        want -= want % 16;
+        if (want == 0) break;
+        if (fread(in, 1, want, f) != want) break;
+        if (CCCryptorUpdate(cr, in, want, out, sizeof(out), &moved) != kCCSuccess || moved == 0) break;
+        if (!seen) {
+            if (moved < 12 || memcmp(out, "DSTMMOD1", 8) != 0) break;
+            memcpy(&zlen, out + 8, 4);
+            if (zlen < 22 || zlen > 800u * 1024u * 1024u) break;
+            seen = 1;
+        }
+        size_t off = 0;
+        if (skip > 0) { size_t k = (skip < (long long)moved) ? (size_t)skip : moved; off = k; skip -= (long long)k; }
+        size_t n = moved - off;
+        if (written + (long long)n > (long long)zlen) n = (size_t)((long long)zlen - written);
+        if (n && fwrite(out + off, 1, n, o) != n) { written = -1; break; }
+        written += (long long)n;
+        left -= (long long)want;
+        if (written >= (long long)zlen) break;
+    }
+    fclose(o); CCCryptorRelease(cr); fclose(f);
+    return (seen && written == (long long)zlen) ? 1 : 0;
+}
+
+/* 原版 .modmgr/library.json 的键是「显示名 / 夸克uid / mid / 目录名」→ [目录名]。
+ * 管理器就是靠它把已装模组和清单条目对应起来（原版样本 782 B 即此结构）。 */
+static void dstm_library_add(NSString *dirName, NSString *name, NSString *mid,
+                             NSString *uid, NSString *stem) {
+    NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/DoNotStarveTogether"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *stage = [docs stringByAppendingPathComponent:@".modmgr"];
+    [fm createDirectoryAtPath:stage withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *fp = [stage stringByAppendingPathComponent:@"library.json"];
+    NSMutableDictionary *lib = nil;
+    NSData *d = [NSData dataWithContentsOfFile:fp];
+    if (d) {
+        id j = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+        if ([j isKindOfClass:[NSDictionary class]]) lib = [(NSDictionary *)j mutableCopy];
+    }
+    if (!lib) lib = [NSMutableDictionary dictionary];
+    NSArray *v = @[dirName];
+    NSArray *ks = @[name ?: @"", mid ?: @"", uid ?: @"", stem ?: @"", dirName ?: @""];
+    for (NSString *k in ks) { if (k.length) lib[k] = v; }
+    NSData *out = [NSJSONSerialization dataWithJSONObject:lib options:0 error:nil];
+    if (out) [out writeToFile:fp atomically:YES];
+}
+
 static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
     NSArray *items = [msg[@"items"] isKindOfClass:[NSArray class]] ? msg[@"items"] : nil;
     if (!items.count) { dstm_reply(self, cb, @{@"error": @"没有可下载的模组"}); return; }
@@ -747,11 +824,9 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSMutableArray *okNames = [NSMutableArray array];
         NSMutableArray *badNames = [NSMutableArray array];
-        NSMutableArray *stagedList = nil;   /* v33 投进 .modmgr 的 .dat */
         NSUInteger idx = 0;
         NSFileManager *fm = [NSFileManager defaultManager];
         NSString *tmpZip = [NSTemporaryDirectory() stringByAppendingPathComponent:@"dstm_cloud_mod.zip"];
-        NSString *stageDir = dstm_stage_dir();
         for (id it in items) {
             if (g_cancel_download) {
                 dstm_log(@"lib_download cancelled by user");
@@ -818,27 +893,35 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
                 [fm removeItemAtPath:tmpZip error:nil];
                 continue;
             }
-            /* v33：不再自己解压。按原版做法把 .dat 投进 .modmgr/，交给原生导入器：
-             * 原版日志为 import begin …/.modmgr → import workshop-x ok=1 已导入
-             * → import done ws-…-45格物品栏.dat installed=1 → mod_adapt import。
-             * 我们 v13~v32 一直在自己 unzip，导致 .modmgr/library.json、mod_adapt、
-             * ktex、引擎注册这条原生链从未真正跑起来。 */
+            /* v36：本地完成原版那一步——把 .dat 解密成内层 zip、解到 mods/<workshop-x>、
+             * 删除 .dat、写 .modmgr/library.json。v33~v35 指望原生 import 来做这件事，
+             * 但真机证明 import 是"从文件App导入"的入口（会弹系统文件管理器），
+             * 且在我们这里从未产出 import begin / 已导入 / library.json。 */
             NSDictionary *fi = [fm attributesOfItemAtPath:tmpZip error:nil];
             long long dsize = fi ? [fi fileSize] : 0;
             NSString *stem = (zs.length ? zs : usedId);
-            NSString *stage = [stageDir stringByAppendingPathComponent:
-                              [stem stringByAppendingString:@".dat"]];
-            [fm removeItemAtPath:stage error:nil];
-            NSError *me = nil;
-            if (![fm moveItemAtPath:tmpZip toPath:stage error:&me]) {
-                [badNames addObject:[NSString stringWithFormat:@"投递「%@」失败：%@", nm,
-                                     me.localizedDescription ?: @"-"]];
-                dstm_log(@"lib_download stage FAIL %@: %@", nm, me.localizedDescription ?: @"-");
+            NSString *inner = [NSTemporaryDirectory() stringByAppendingPathComponent:@"dstm_mod_inner.zip"];
+            [fm removeItemAtPath:inner error:nil];
+            if (!dstm_dat_unpack(tmpZip, inner)) {
+                [badNames addObject:[NSString stringWithFormat:@"解包「%@」失败：DSTMMOD1 解密不通过", nm]];
+                dstm_log(@"lib_download UNPACK FAIL %@ (%lld bytes)", nm, dsize);
+                [fm removeItemAtPath:tmpZip error:nil];
                 continue;
             }
-            if (!stagedList) stagedList = [NSMutableArray array];
-            [stagedList addObject:stage];
-            dstm_log(@"lib_download %@ -> .modmgr/%@.dat (%lld bytes)", nm, stem, dsize);
+            for (NSString *suf in @[@"", @".disabled", @".off"]) {
+                [fm removeItemAtPath:[dest stringByAppendingString:suf] error:nil];
+            }
+            int rc = dstm_zip_extract([inner fileSystemRepresentation], [dest fileSystemRepresentation]);
+            [fm removeItemAtPath:inner error:nil];
+            [fm removeItemAtPath:tmpZip error:nil];
+            dstm_log(@"lib_download %@ -> %@ rc=%d (dat=%lld)", nm, dirName, rc, dsize);
+            if (rc <= 0) {
+                [badNames addObject:[NSString stringWithFormat:@"解压「%@」失败(rc=%d)", nm, rc]];
+                continue;
+            }
+            dstm_fix_single_root(dest);
+            dstm_write_marker(dest, (usedId.length ? usedId : md), nm);
+            dstm_library_add(dirName, nm, md, um, stem);
             [okNames addObject:nm];
             double doneFrac = total ? ((double)idx / (double)total) : 1.0;
             if (doneFrac > 0.98) doneFrac = 0.98;
@@ -860,33 +943,16 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
                 dstm_log(@"lib_download failed: %@", joined);
                 dstm_reply(self, cb, @{@"error": joined, @"errors": errors});
             } else {
-                dstm_log(@"lib_download done: %@ 已投递 %lu 个 .dat 到 .modmgr",
-                         okNames, (unsigned long)stagedList.count);
+                dstm_log(@"lib_download done: %@ （%lu 个已解密装入 mods/，library.json 已更新）",
+                         okNames, (unsigned long)okNames.count);
                 dstm_fetch_native_manifest();
                 dstm_reply(self, cb, @{@"ok": @YES, @"installed": okNames,
-                                       @"staged": stagedList ?: @[],
                                        @"cancelled": @(g_cancel_download != 0)});
-                /* v33：交回原生导入器完成安装（原版行为）。
-                 * 原生 import 会解 .dat、建 mods/workshop-x/、写 .modmgr/library.json，
-                 * 并触发 mod_adapt / ktex —— 这条链我们此前从未真正跑起来。 */
-                if (stagedList.count && g_orig_handle) {
-                    /* v35 修正（v34 真机 import begin=0 的直接原因）：
-                     *   1) v34 只传了 cmd，把 UI 原始参数全丢了；
-                     *   2) v34 在全局队列里直接调原生 handle: —— 原生导入是
-                     *      WebView/主线程流程，子线程调用会静默不执行。
-                     * 现在：保留原始参数 + 去掉本次 cb + 回主线程调用。 */
-                    NSMutableDictionary *m2 = [NSMutableDictionary dictionary];
-                    if ([msg isKindOfClass:[NSDictionary class]]) [m2 addEntriesFromDictionary:msg];
-                    [m2 removeObjectForKey:@"cb"];
-                    m2[@"cmd"] = @"import";
-                    UIViewController *vc = self;
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        ((void (*)(id, SEL, id))g_orig_handle)(vc, sel_registerName("handle:"), m2);
-                    });
-                    dstm_log(@"lib_download 已转交原生 import（%lu 个 .dat，主线程）",
-                             (unsigned long)stagedList.count);
-                }
-            }
+                /* v36：不再转交原生 import —— 原生 import 是"从文件App导入"
+                 * 的入口，v35 那样调用会直接弹出系统文件管理器（真机已复现）。
+                 * 改为在本地自己完成原版那一步：.dat 解密 -> mods/workshop-x
+                 * -> 删除 .dat -> 写 .modmgr/library.json。*/
+           }
         });
     });
 }
