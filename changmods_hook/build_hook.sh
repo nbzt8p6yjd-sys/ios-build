@@ -80,3 +80,6 @@ ls -lh ChangMods.dylib
 #   UI 本来就有 auth_progress handler，我们一直没发）；成功后跑一遍
 #   dstm_align_installed：把本地已装 workshop 目录与今日云端清单对上号，
 #   library.json 写三键（中文名 / 12位uid / workshop-号）。
+# v45：v44 的对齐只在 auth_sync 后跑（那时还没下载，对齐 0 个）→ 下载完成（lib_download
+#   成功回调）与启动前（dstm_do_start）各再对齐一次（dstm_align_from_disk，读
+#   mods/.dstm_cloud_manifest.json 的 120 条 items）。
