@@ -87,3 +87,6 @@ ls -lh ChangMods.dylib
 
 # v55：设备号存钥匙串（Security.framework，卸载重装不变）→ mm:// 下发 ui.html 时把
 #   window.__DSTM_DEV_ID__ 注入进 </head> 前，UI 登录的 device 优先用它（兜底才用 localStorage）。
+
+# v57：修断网重启弹夸克登录 —— ① 云 UI 成功后落盘 .modmgr/ui_cache.html，断网时优先用缓存副本
+#   下发（不再回退原版内嵌 UI）；② auth_sync 断网且本地今日清单有效 → 直接回 ok/pass_ok（离线放行）。
