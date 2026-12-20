@@ -692,6 +692,21 @@ static NSString *dstm_dir_name(NSString *n, NSString *mid, NSString *u, NSString
     return @"cloudmod";
 }
 
+/* v51: 下载进度上下文 —— 原版下载弹窗有文件大小 + 实时读条；我们原来只有「下载第几个」的静态文案，
+   且只按 idx/total 分段（单个 300MB 大模组全程不动、没有大小）。现在按 task 已收字节/总字节
+   每 200ms 推一次 progress（UI 的 import_begin/progress → showProg/setProg 会画条 + 百分比）。 */
+static id g_dl_owner = nil;
+static NSString *g_dl_name = nil;
+static double g_dl_base = 0.0, g_dl_span = 1.0;
+
+static NSString *dstm_human_bytes(int64_t b) {
+    if (b < 0) b = 0;
+    if (b < 1024) return [NSString stringWithFormat:@"%lld B", b];
+    if (b < 1024LL * 1024) return [NSString stringWithFormat:@"%.1f KB", b / 1024.0];
+    if (b < 1024LL * 1024 * 1024) return [NSString stringWithFormat:@"%.1f MB", b / 1048576.0];
+    return [NSString stringWithFormat:@"%.2f GB", b / 1073741824.0];
+}
+
 /* 阻塞式下载到文件（不走内存）。v21 用 dataWithContentsOfURL 把整个模组读进 RAM，
  * 云端 133MB 的「丰耘秘境」连续两次失败（一次 51s、一次 5min），而 46KB/1.2MB 秒成，
  * 典型内存/单请求体积问题。 */
@@ -731,11 +746,39 @@ static int dstm_dl_to_file(NSString *urlStr, NSString *dest, NSString **errstr) 
             dispatch_semaphore_signal(sem);
         }];
     [task resume];
+    __block volatile int dlDone = 0;
+    dispatch_source_t dlTick = NULL;
+    if (g_dl_owner) {
+        dlTick = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                        dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0));
+        dispatch_source_set_timer(dlTick, dispatch_time(DISPATCH_TIME_NOW, 0),
+                                  (uint64_t)200 * NSEC_PER_MSEC, (uint64_t)50 * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(dlTick, ^{
+            if (dlDone) return;
+            int64_t rcvd = task.countOfBytesReceived;
+            int64_t exp = task.countOfBytesExpectedToReceive;
+            if (exp <= 0 && rcvd <= 0) return;
+            double sub = exp > 0 ? (double)rcvd / (double)exp : 0.0;
+            if (sub < 0) sub = 0;
+            if (sub > 1) sub = 1;
+            double frac = g_dl_base + g_dl_span * sub;
+            if (frac > 0.97) frac = 0.97;
+            NSString *msg = exp > 0
+                ? [NSString stringWithFormat:@"正在下载「%@」  %@ / %@（%d%%）",
+                   g_dl_name ?: @"", dstm_human_bytes(rcvd), dstm_human_bytes(exp), (int)(sub * 100.0)]
+                : [NSString stringWithFormat:@"正在下载「%@」  已接收 %@",
+                   g_dl_name ?: @"", dstm_human_bytes(rcvd)];
+            if (g_dl_owner) dstm_js_event(g_dl_owner, @"progress", @{@"frac": @(frac), @"msg": msg});
+        });
+        dispatch_resume(dlTick);
+    }
     if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3600 * NSEC_PER_SEC))) != 0) {
         [task cancel];
         ok = 0;
         berr = @"下载超时";
     }
+    dlDone = 1;
+    if (dlTick) { dispatch_source_cancel(dlTick); dlTick = NULL; }
     [ses finishTasksAndInvalidate];
     if (!ok && errstr) {
         if (bstatus == 404) *errstr = @"云端没有这个模组的文件";
@@ -968,10 +1011,14 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
             NSString *dirName = dstm_dir_name(nm, md, um, zs);
             NSString *dest = [modsRoot stringByAppendingPathComponent:dirName];
             idx++;
-            double frac = total ? ((double)(idx - 1) / (double)total + 0.02) : 0.02;
-            if (frac > 0.98) frac = 0.98;
+            g_dl_owner = self;
+            g_dl_name = nm;
+            g_dl_base = total ? (double)(idx - 1) / (double)total : 0.0;
+            g_dl_span = total ? 1.0 / (double)total : 1.0;
+            double frac = g_dl_base + 0.01;
+            if (frac > 0.97) frac = 0.97;
             dstm_js_event(self, @"progress", @{@"frac": @(frac),
-                @"msg": [NSString stringWithFormat:@"正在下载「%@」(%lu/%lu)", nm, (unsigned long)idx, (unsigned long)total]});
+                @"msg": [NSString stringWithFormat:@"正在下载「%@」(%lu/%lu)…", nm, (unsigned long)idx, (unsigned long)total]});
 
             NSString *dlerr = nil;
             NSString *usedId = nil;
@@ -1010,6 +1057,8 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
                              got_sz, head[0] ? head[0] : '?'];
                 }
             }
+            g_dl_owner = nil;
+            g_dl_name = nil;
             if (!got) {
                 /* 单个失败不再中断整批：v21 是一个失败 break，后面全没下 */
                 [badNames addObject:[NSString stringWithFormat:@"下载「%@」失败：%@", nm, dlerr ?: @"未知错误"]];
