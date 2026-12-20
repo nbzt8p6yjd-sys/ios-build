@@ -27,7 +27,7 @@ COMMON="-arch arm64 -target arm64-apple-ios12.0 -isysroot $SDK -Os -g0"
 # v33：回到零 interpose 基线（= v30/v28 真机验证过：能进游戏、不闪退）。
 # v29/v32 接管 open/fopen 造成递归闪退，v33 改为投递 .dat 给原生 import，
 # 不再需要任何 libc 钩子。
-clang $COMMON -DCM_NO_INTERPOSE -c changmods.c -o changmods.o
+clang $COMMON -DCM_DIR_HOOKS=1 -DCM_FIX_ROOT_LEN=1 -c changmods.c -o changmods.o
 
 # 2) hook（ObjC runtime）—— 需要 -fobjc-arc
 clang $COMMON -fobjc-arc -c changmods_hook.m -o changmods_hook.o
