@@ -1109,17 +1109,17 @@ static uintptr_t dstm_libmodmgr_base(void) {
  * 走内部函数而不是 JS 层 "import" 命令：后者会弹系统文件选择器（v35 复现过）。 */
 static void dstm_native_doimport(NSArray *datPaths) {
     uintptr_t base = dstm_libmodmgr_base();
-    if (!base) { dstm_log(@"v42 doImport: libmodmgr base NOT FOUND"); return; }
+    if (!base) { dstm_log(@"v43 doImport: libmodmgr base NOT FOUND"); return; }
     void (*fn)(NSArray *, int, int) =
         (void (*)(NSArray *, int, int))(void *)(base + 0x62820UL);
-    dstm_log(@"v42 doImport -> %@", datPaths.lastObject);
+    dstm_log(@"v43 doImport -> %@", datPaths.lastObject);
     @try {
         fn(datPaths, 0, 1);
     } @catch (NSException *e) {
         /* v40 就是这么崩的（NSString 被当数组枚举）。包起来：失败只写日志，不带崩 App。 */
-        dstm_log(@"v42 doImport EXCEPTION %@: %@", e.name, e.reason);
+        dstm_log(@"v43 doImport EXCEPTION %@: %@", e.name, e.reason);
     }
-    dstm_log(@"v42 doImport 返回");
+    dstm_log(@"v43 doImport 返回");
 }
 
 static void dstm_seed_v5_session(uintptr_t base) {
