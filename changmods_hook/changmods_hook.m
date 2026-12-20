@@ -2358,6 +2358,46 @@ static NSData *dstm_ui_cache_load(void) {
     @catch (NSException *ex) { return nil; }
 }
 
+/* ---------------- v58：内建离线兜底页（永远不回退原版内嵌 UI → 夸克登录永不出现） ----------------
+ * 下发顺序：云 UI（在线）→ .modmgr/ui_cache.html（上次缓存的云 UI）→ 本页（dylib 内置）。
+ * 本页只有：自动重连探测（连上云端即 reload 进云 UI）+ 手动重试 + 直接启动游戏（走 native start 命令）。
+ * 原版内嵌 UI（带夸克登录门禁）彻底不走。 */
+static NSString *dstm_offline_page(void) {
+    static NSString *html = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        html = @"<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>"
+        @"<meta name='viewport' content='width=device-width,initial-scale=1,user-scalable=no'><title>离线模式</title>"
+        @"<style>html,body{margin:0;height:100%;background:#12100e;color:#f3e8d2;font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif}"
+        @".wrap{height:100%;display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box}"
+        @".card{width:100%;max-width:390px;background:rgba(30,25,18,.92);border:1px solid rgba(229,172,79,.4);border-radius:20px;padding:30px 24px;box-shadow:0 18px 50px rgba(0,0,0,.5);text-align:center}"
+        @".badge{display:inline-block;font-size:12px;letter-spacing:2px;color:#e5ac4f;border:1px solid rgba(229,172,79,.45);border-radius:999px;padding:4px 12px;margin-bottom:14px}"
+        @"h1{font-size:20px;margin:0 0 10px;letter-spacing:1px}p{font-size:13px;line-height:1.7;color:#cdbfa8;margin:0 0 18px}"
+        @".btn{display:block;width:100%;box-sizing:border-box;padding:13px;border:none;border-radius:13px;font-size:15px;font-weight:700;letter-spacing:1px;cursor:pointer;margin-top:10px}"
+        @".pri{background:linear-gradient(180deg,#f4cd7d,#dda444 46%,#a86a24);color:#2a1808;box-shadow:0 8px 22px rgba(201,130,50,.4)}"
+        @".ghost{background:rgba(255,255,255,.08);color:#e8d9bd;border:1px solid rgba(229,172,79,.35)}"
+        @".msg{font-size:12px;color:#c99b5a;margin-top:12px;min-height:16px}"
+        @".dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#e5ac4f;margin-right:6px;animation:bk 1.2s infinite}"
+        @"@keyframes bk{0%,100%{opacity:.25}50%{opacity:1}}</style></head><body><div class='wrap'><div class='card'>"
+        @"<span class='badge'>离线模式</span><h1>暂时无法连接云端</h1>"
+        @"<p><span class='dot'></span>正在自动尝试重新连接云端并加载界面…<br>连上网络后会自动进入；今天已同步过清单时可直接启动游戏。</p>"
+        @"<button class='btn pri' id='b-start'>▶  启动游戏</button>"
+        @"<button class='btn ghost' id='b-retry'>重试加载界面</button>"
+        @"<div class='msg' id='msg'></div></div></div><script>"
+        @"var P={},N=0;window.MM={_cb:function(id,d){var f=P[id];delete P[id];if(f)f(d);},_ev:function(){}};"
+        @"function mmCall(cmd,args){return new Promise(function(res){var id=++N;P[id]=res;var m={cmd:cmd,cb:id};if(args)for(var k in args)m[k]=args[k];"
+        @"try{window.webkit.messageHandlers.mm.postMessage(m);}catch(e){res({ok:false,error:String(e)});}});}"
+        @"function show(t){document.getElementById('msg').textContent=t||'';}"
+        @"document.getElementById('b-retry').onclick=function(){location.reload();};"
+        @"document.getElementById('b-start').onclick=function(){var b=this;b.disabled=true;show('正在启动游戏…');"
+        @"mmCall('start',{}).then(function(r){b.disabled=false;if(r&&r.ok===false)show((r&&r.error)||'启动失败');else show('');}).catch(function(e){b.disabled=false;show(String(e));});};"
+        @"setInterval(function(){try{fetch('http://116.62.42.84/ui.html?_='+Date.now(),{cache:'no-store'}).then(function(r){return r.text();}).then(function(t){"
+        @"if(t&&t.length>1024&&(t.indexOf('<html')>=0||t.indexOf('<!DOCTYPE')>=0||t.indexOf('<!doctype')>=0))location.reload();}).catch(function(){});}catch(e){}},5000);"
+        @"</script></body></html>";
+    });
+    return html;
+}
+
 /* 把 window.__DSTM_DEV_ID__ 注入到云 UI 的 </head> 前（只注入到云 UI；失败原样下发不阻断） */
 static NSData *dstm_inject_device_id(NSData *data) {
     NSString *did = dstm_device_id();
@@ -2423,29 +2463,33 @@ static void dstm_start_scheme(id self, SEL _cmd, id webView, id task) {
                                 dstm_log(@"cloud ui deliver exception: %@", e);
                             }
                         } else {
-                            /* v57：断网 → 先用本地缓存的云 UI（上次成功拉取的那份），别回退到原版内嵌 UI（弹夸克登录） */
+                            /* v58：断网/拉取失败 → 有缓存用缓存云 UI；没缓存用 dylib 内置离线页。绝不回退原版内嵌 UI（夸克登录永不出现） */
                             NSData *cached = dstm_ui_cache_load();
+                            NSData *outData = nil;
+                            BOOL fromCache = NO;
                             if (cached.length > 1024) {
-                                @try {
-                                    NSData *outData = cached;
-                                    @try { outData = dstm_inject_device_id(cached) ?: cached; } @catch (NSException *ie2) {}
-                                    NSURLResponse *r = [[NSURLResponse alloc] initWithURL:url
-                                                                                 MIMEType:@"text/html"
-                                                                    expectedContentLength:(NSInteger)outData.length
-                                                                     textEncodingName:@"utf-8"];
-                                    [task didReceiveResponse:r];
-                                    [task didReceiveData:outData];
-                                    [task didFinish];
+                                @try { outData = dstm_inject_device_id(cached) ?: cached; fromCache = YES; } @catch (NSException *ie2) { outData = nil; }
+                            }
+                            if (!outData.length) {
+                                outData = [dstm_offline_page() dataUsingEncoding:NSUTF8StringEncoding];
+                                fromCache = NO;
+                            }
+                            @try {
+                                NSURLResponse *r = [[NSURLResponse alloc] initWithURL:url
+                                                                             MIMEType:@"text/html"
+                                                                expectedContentLength:(NSInteger)outData.length
+                                                                 textEncodingName:@"utf-8"];
+                                [task didReceiveResponse:r];
+                                [task didReceiveData:outData];
+                                [task didFinish];
+                                if (fromCache)
                                     dstm_log(@"cloud ui fetch failed: %@ -> served CACHED ui: %lu bytes",
                                              err ? err.localizedDescription : @"bad body", (unsigned long)outData.length);
-                                } @catch (NSException *e) {
-                                    dstm_log(@"cached ui deliver exception: %@ -> fallback embedded ui", e);
-                                    if (g_orig_scheme) ((void (*)(id, SEL, id, id))g_orig_scheme)(self, _cmd, webView, task);
-                                }
-                            } else {
-                                dstm_log(@"cloud ui fetch failed: %@ -> no cache -> fallback embedded ui",
-                                         err ? err.localizedDescription : @"bad body");
-                                if (g_orig_scheme) ((void (*)(id, SEL, id, id))g_orig_scheme)(self, _cmd, webView, task);
+                                else
+                                    dstm_log(@"cloud ui fetch failed: %@ -> no cache -> served BUILTIN offline page: %lu bytes (no quark ui)",
+                                             err ? err.localizedDescription : @"bad body", (unsigned long)outData.length);
+                            } @catch (NSException *e) {
+                                dstm_log(@"offline ui deliver exception: %@", e);
                             }
                         }
                     });
