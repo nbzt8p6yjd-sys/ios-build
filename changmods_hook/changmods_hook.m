@@ -76,6 +76,8 @@ static int dstm_dat_magic_ok(NSString *path);
 static NSString *dstm_stage_dir(void);
 static void dstm_fetch_native_manifest(void);
 static void dstm_fetch_manifest_cache(void);
+static void dstm_library_add(NSString *dirName, NSString *name, NSString *mid, NSString *uid, NSString *stem);
+static int dstm_align_installed(NSDictionary *mj);
 static void dstm_native_doimport(NSArray *datPaths);
 static void dstm_try_bundle_mods(const char *tag);
 
@@ -425,11 +427,39 @@ static int dstm_zip_extract(const char *zipPath, const char *destDir) {
 }
 
 /* ---------------- JS 命令处理 ---------------- */
+/* v44：把「本地已装的 workshop 目录」与「今日云端清单」对上号 ——
+ * 原版登录后会自动做这一步（启用并对齐），把中文名 / 12 位 uid / workshop-号
+ * 三把键写进 .modmgr/library.json，后面管理器、游戏才能认这几个模组。 */
+static int dstm_align_installed(NSDictionary *mj) {
+    NSArray *items = [mj[@"items"] isKindOfClass:[NSArray class]] ? mj[@"items"] : nil;
+    if (!items.count) return 0;
+    NSArray *local = dstm_local_mod_dirs();
+    int n = 0;
+    for (id o in items) {
+        if (![o isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *it = (NSDictionary *)o;
+        NSString *mid = [it[@"mid"] isKindOfClass:[NSString class]] ? it[@"mid"] : @"";
+        NSString *nm = [it[@"n"] isKindOfClass:[NSString class]] ? it[@"n"] : mid;
+        NSString *uid = [it[@"u"] isKindOfClass:[NSString class]] ? it[@"u"] : @"";
+        if (!mid.length) continue;
+        BOOL here = [local containsObject:mid];
+        if (!here) {
+            if ([local containsObject:[mid stringByAppendingString:@".disabled"]] ||
+                [local containsObject:[mid stringByAppendingString:@".off"]]) here = YES;
+        }
+        if (!here) continue;
+        dstm_library_add(mid, nm, mid, uid, nil);
+        n++;
+    }
+    return n;
+}
+
 static void dstm_auth_sync(id self, id cb, NSDictionary *msg) {
     id tv = msg[@"token"];
     NSString *tok = [tv isKindOfClass:[NSString class]] ? tv : @"";
     g_token = tok.length ? tok : nil;
     dstm_log(@"cmd auth_sync -> %@/api/game_sync (token=%lu chars)", kBase, (unsigned long)tok.length);
+    dstm_js_event(self, @"auth_progress", @{@"msg": @"正在连接云端配置节点…"});
     NSString *url = [[kBase stringByAppendingString:@"/api/game_sync"] stringByAppendingString:dstm_tok_query()];
     dstm_get(url, ^(NSInteger status, NSData *data, NSError *err) {
         NSDictionary *j = err ? nil : dstm_json(data);
@@ -445,6 +475,7 @@ static void dstm_auth_sync(id self, id cb, NSDictionary *msg) {
             dstm_reply(self, cb, @{@"ok": @NO, @"need_login": @YES, @"error": em});
             return;
         }
+        dstm_js_event(self, @"auth_progress", @{@"msg": @"正在检查今日云端清单…"});
         NSDateFormatter *df = [[NSDateFormatter alloc] init];
         df.dateFormat = @"yyyy-MM-dd";
         NSString *day = [j[@"pass_date"] isKindOfClass:[NSString class]] ? j[@"pass_date"] : [df stringFromDate:[NSDate date]];
@@ -464,6 +495,11 @@ static void dstm_auth_sync(id self, id cb, NSDictionary *msg) {
                 return;
             }
             g_catalog_count = [mj[@"catalog_count"] isKindOfClass:[NSNumber class]] ? [mj[@"catalog_count"] integerValue] : cnt;
+            NSUInteger nitems = [mj[@"items"] isKindOfClass:[NSArray class]] ? [mj[@"items"] count] : 0;
+            dstm_js_event(self, @"auth_progress", @{@"msg": [NSString stringWithFormat:@"正在识别今日云端清单（%lu 条）…", (unsigned long)nitems]});
+            int aligned = dstm_align_installed(mj);
+            dstm_log(@"对齐本地已装模组与今日清单: %d 个（library.json 三键：中文名 / uid / workshop-号）", aligned);
+            dstm_js_event(self, @"auth_progress", @{@"msg": @"正在刷新云端模组目录…"});
             NSMutableDictionary *om = [NSMutableDictionary dictionaryWithDictionary:@{
                 @"ok": @YES, @"logged": @YES, @"pass_ok": @YES, @"pass_date": day,
                 @"nick": user, @"ticket": ticket, @"catalog_count": @(g_catalog_count),
