@@ -29,11 +29,14 @@ COMMON="-arch arm64 -target arm64-apple-ios12.0 -isysroot $SDK -Os -g0"
 # 不再需要任何 libc 钩子。
 #
 # v37：修 dstm_dat_unpack 只读 32 字节头（v36 读 48 → CBC 链断 → 解密不通过）。
-v38d、v39：诊断 + 识别补齐 —— 编译配置与 v37 完全一致（仍只注册目录 4 条，不碰
-#   open/fopen/stat/lstat/access，避开 v29/v32 递归闪退）；只在 hook 里加了两段
-#   只读诊断：把内存虚拟 databundles/scripts.zip 流拷到
+# v38d、v39：诊断 + 识别补齐 —— 编译配置与 v37 完全一致（仍只注册目录 4 条，不碰
+#   open/fopen/stat/lstat/access，避开 v29/v32 递归闪退）。
+#   v38d 加了两段只读诊断：把内存虚拟 databundles/scripts.zip 流拷到
 #   Documents/DoNotStarveTogether/dstm_scripts_dump.zip，以及对 modinfo.lua 的
-#   多种路径形态做 access/stat/fopen/realpath 实测。不改任何既有行为。
+#   多种路径形态做 access/stat/fopen/realpath 实测。
+#   v39 再加：把服务端 /api/game_manifest.json（原生 7 字段清单明文）落盘到
+#   Library/modmgr/manifest_cache.json，并给 .modmgr/library.json 补上清单的
+#   12 位 uid 键 —— 补原版“识别每日清单”那一步的输入。不改任何既有行为。
 clang $COMMON -DCM_DIR_HOOKS=1 -DCM_FIX_ROOT_LEN=1 -c changmods.c -o changmods.o
 
 # 2) hook（ObjC runtime）—— 需要 -fobjc-arc
