@@ -67,8 +67,6 @@ static int dstm_is_disabled_dir(NSString *dir);
 static void dstm_refresh_modsettings(void);
 static void dstm_manifest_migrate(void);
 static void dstm_path_diag(void);
-static void dstm_vzip_dump(const char *tag);
-static void dstm_modpath_probe(void);
 static void dstm_write_marker(NSString *dir, NSString *idv, NSString *nm);
 static NSDictionary *dstm_marker_of(NSString *leaf);
 static NSString *dstm_marker_name(NSString *leaf);
@@ -855,7 +853,10 @@ static void dstm_library_add(NSString *dirName, NSString *name, NSString *mid,
     }
     if (!lib) lib = [NSMutableDictionary dictionary];
     NSArray *v = @[dirName];
-    NSArray *ks = @[name ?: @"", mid ?: @"", uid ?: @"", stem ?: @"", dirName ?: @""];
+    /* v43：键集对齐原版 library.json —— 中文名 / 12 位 uid / workshop-号（不再写 ws-… stem 那一把，
+     * 原版 782 B 那份样本里没有它）。 */
+    (void)stem;
+    NSArray *ks = @[name ?: @"", mid ?: @"", uid ?: @"", dirName ?: @""];
     for (NSString *k in ks) { if (k.length) lib[k] = v; }
     NSData *out = [NSJSONSerialization dataWithJSONObject:lib options:0 error:nil];
     if (out) [out writeToFile:fp atomically:YES];
@@ -1001,10 +1002,7 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
             dstm_fix_single_root(dest);
             dstm_write_marker(dest, (usedId.length ? usedId : md), nm);
             NSString *muid = dstm_manifest_uid(md, nm, stem);
-            dstm_library_add(dirName, nm, md, (muid.length ? muid : um), stem);
-            /* 清单 uid（12 位）和目录 u 不同时两把都写，跟原版 library.json 键集对齐 */
-            if (muid.length && um.length && ![muid isEqualToString:um])
-                dstm_library_add(dirName, nm, md, um, stem);
+            dstm_library_add(dirName, nm, md, (muid.length ? muid : um), nil);
             [okNames addObject:nm];
             double doneFrac = total ? ((double)idx / (double)total) : 1.0;
             if (doneFrac > 0.98) doneFrac = 0.98;
@@ -1365,171 +1363,6 @@ static void dstm_manifest_migrate(void) {
         dstm_log(@"[path] 已清除旧版误写的 manifest.dat (%lu B)，原生路径归还游戏", (unsigned long)head.length);
 }
 
-/* ================= v38d 诊断：把内存虚拟 databundles/scripts.zip 原样落盘 =================
- *
- * 为什么能做：libmodmgr 的 fopen interpose(0xE6764) 用 0xE9334 判定路径尾是否为
- * 解密串 "databundles/scripts.zip"（实测条件：长度>=0x17、末位 upper=='P'、
- * len-5=='.'、len-12=='/'、len-11 upper=='S'，大小写无关），命中且是只读模式时
- * 返回 funopen(ctx, read=0xE9E3C, write=NULL, seek=0xEA4A4, close=0xEA530) 的内存流。
- * 0xE9498 每次命中都 calloc(1,0x1928) 新建一份独立 ctx（游标 +0x658/+0x668 都在 ctx
- * 里），所以我们的流与引擎自己的流互不干扰；共享的只有 0xB7E650 那份模板（只读）。
- *
- * 本版 build_hook.sh 是 CM_DIR_HOOKS=1：ChangMods 只注册目录 4 条（opendir/readdir/
- * closedir/rewinddir），**没有**注册 fopen/stat/access —— 所以我们这里的 fopen 走的
- * 是与引擎完全相同的那条 libmodmgr 链，读到的就是引擎看到的东西。
- *
- * 时机：ctor+4s（悬浮窗已起、引擎还没起 —— 引擎要点"启动"才跑），我们是唯一的读者。
- * 只做只读 + 写自己的 dump 文件，不改任何既有行为；有 marker 只跑一次。
- */
-static int g_vzip_dump_ok = 0;
-static volatile int g_vzip_dump_busy = 0;
-
-static NSString *dstm_dump_dir(void) {
-    NSString *d = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/DoNotStarveTogether"];
-    [[NSFileManager defaultManager] createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil];
-    return d;
-}
-
-/* 返回 1 表示已拿到完整可用的流（不关心是否本次新写的） */
-static int dstm_vzip_dump_try(const char *tag, NSString *path) {
-    NSString *dir = dstm_dump_dir();
-    NSString *fin = [dir stringByAppendingPathComponent:@"dstm_scripts_dump.zip"];
-    NSFileManager *fm = [NSFileManager defaultManager];
-    if ([fm fileExistsAtPath:fin]) {
-        unsigned long long sz = [[fm attributesOfItemAtPath:fin error:nil][NSFileSize] unsignedLongLongValue];
-        dstm_log(@"[vzip:%s] 已有 dump %llu B，跳过", tag, sz);
-        return sz > 0x10000;
-    }
-
-    FILE *in = fopen(path.fileSystemRepresentation, "rb");
-    if (!in) {
-        dstm_log(@"[vzip:%s] fopen 失败 errno=%d (%@)", tag, errno, path);
-        return 0;
-    }
-    NSString *tmp = [dir stringByAppendingPathComponent:@"dstm_scripts_dump.part"];
-    FILE *out = fopen(tmp.fileSystemRepresentation, "wb");
-    if (!out) {
-        dstm_log(@"[vzip:%s] 建临时文件失败 errno=%d", tag, errno);
-        fclose(in);
-        return 0;
-    }
-
-    unsigned char buf[32768];
-    unsigned long total = 0;
-    size_t r;
-    int head_logged = 0, bad = 0;
-    CC_SHA256_CTX shactx;
-    CC_SHA256_Init(&shactx);
-    while ((r = fread(buf, 1, sizeof buf, in)) > 0) {
-        if (!head_logged) {
-            head_logged = 1;
-            dstm_log(@"[vzip:%s] 流头 8 字节 = %02x %02x %02x %02x %02x %02x %02x %02x%s",
-                     tag, buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
-                     (buf[0] == 'P' && buf[1] == 'K') ? " -> PK 命中" : " -> 非 PK");
-        }
-        CC_SHA256_Update(&shactx, buf, (CC_LONG)r);
-        if (fwrite(buf, 1, r, out) != r) { bad = 2; break; }
-        total += (unsigned long)r;
-    }
-    int readErr = ferror(in);
-    int we = ferror(out);
-    fclose(in);
-    fclose(out);
-    unsigned char md[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256_Final(md, &shactx);
-    NSMutableString *hex = [NSMutableString string];
-    for (int i = 0; i < 16; i++) [hex appendFormat:@"%02x", md[i]];
-    dstm_log(@"[vzip:%s] 读完 total=%lu ferror(in)=%d ferror(out)=%d errno=%d sha256=%.32s",
-             tag, total, readErr, we, errno, hex.UTF8String);
-
-    if (bad || readErr || we || total < 0x10000) {
-        [fm removeItemAtPath:tmp error:nil];
-        return 0;
-    }
-    NSError *mv = nil;
-    if (![fm moveItemAtPath:tmp toPath:fin error:&mv]) {
-        dstm_log(@"[vzip:%s] rename 失败: %@", tag, mv.localizedDescription);
-        return 0;
-    }
-    dstm_log(@"[vzip:%s] 已落盘 dstm_scripts_dump.zip (%lu B, sha256=%.32s)", tag, total, hex.UTF8String);
-    return 1;
-}
-
-static void dstm_vzip_dump(const char *tag) {
-    if (g_vzip_dump_ok || g_vzip_dump_busy) return;
-    g_vzip_dump_busy = 1;
-    NSString *bundle = [[NSBundle mainBundle] bundlePath];
-    /* 三种写法都试：引擎日志里是相对形式 "databundles/scripts.zip"，
-     * 但 0xE9334 只比字符串尾，绝对形式同样命中。 */
-    NSArray *cands = @[
-        [bundle stringByAppendingPathComponent:@"data/databundles/scripts.zip"],
-        [bundle stringByAppendingPathComponent:@"databundles/scripts.zip"],
-        @"databundles/scripts.zip",
-    ];
-    for (NSString *p in cands) {
-        if (dstm_vzip_dump_try(tag, p)) { g_vzip_dump_ok = 1; return; }
-        if ([[NSFileManager defaultManager] fileExistsAtPath:
-                [dstm_dump_dir() stringByAppendingPathComponent:@"dstm_scripts_dump.zip"]]) {
-            g_vzip_dump_ok = 1;
-            return;
-        }
-    }
-    dstm_log(@"[vzip:%s] 三种写法都没拿到流", tag);
-    g_vzip_dump_busy = 0;   /* 允许下个时机重试（start+20s） */
-}
-
-/* ================= v38d 诊断：modinfo.lua 到底哪种路径形态能命中 =================
- *
- * v37 事实：引擎能列出目录名（[CHANG:source] 2 个模组在 ../mods/ 下找不到
- * modinfo.lua），但 stat/access/open 全失败 —— 说明"枚举层"通了、"读取层"没通。
- * 这里在同一进程、同一 CWD、同一条 interpose 链下，把每种可能形态实测一遍，
- * 用结果决定 v39 该补哪一层（而不是再猜）。 */
-static void dstm_modpath_probe(void) {
-    NSString *root = dstm_mods_root();
-    NSString *bundle = [[NSBundle mainBundle] bundlePath];
-    NSString *home = NSHomeDirectory();
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSArray *all = [fm contentsOfDirectoryAtPath:root error:nil];
-    NSString *d = nil;
-    for (NSString *e in all) if ([e hasPrefix:@"workshop-"]) { d = e; break; }
-    if (!d) { dstm_log(@"[probe] mods/ 下没有 workshop-*，先装一个模组再看"); return; }
-
-    NSArray *forms = @[
-        [NSString stringWithFormat:@"../mods/%@/modinfo.lua", d],
-        [NSString stringWithFormat:@"../mods//%@/modinfo.lua", d],
-        [NSString stringWithFormat:@"./../mods/%@/modinfo.lua", d],
-        [NSString stringWithFormat:@"../mods/%@/modmain.lua", d],
-        [NSString stringWithFormat:@"scripts/mods/%@/modinfo.lua", d],
-        [NSString stringWithFormat:@"%@/../mods/%@/modinfo.lua", bundle, d],
-        [NSString stringWithFormat:@"%@/data/../mods/%@/modinfo.lua", bundle, d],
-        [NSString stringWithFormat:@"%@/mods/%@/modinfo.lua", home, d],
-        [NSString stringWithFormat:@"%@/%@/modinfo.lua", root, d],
-        [NSString stringWithFormat:@"%@/%@/modmain.lua", root, d],
-    ];
-    char cwd[1024];
-    dstm_log(@"[probe] 目标 %@ | getcwd=%s", d,
-             getcwd(cwd, sizeof cwd) ? cwd : "(FAIL)");
-    for (NSString *p in forms) {
-        const char *c = p.UTF8String;
-        struct stat st;
-        int a = access(c, F_OK);
-        int s = stat(c, &st);
-        FILE *f = fopen(c, "rb");
-        long fsz = -1;
-        if (f) { fseek(f, 0, SEEK_END); fsz = ftell(f); fclose(f); }
-        char rp[512];
-        const char *rr = realpath(c, rp);
-        dstm_log(@"[probe] access=%d stat=%s st_size=%ld fopen=%s len=%ld | real=%.120s | raw=%.90s",
-                 a, s == 0 ? "ok" : "no", s == 0 ? (long)st.st_size : -1L,
-                 f ? "ok" : "no", fsz, rr ? rr : "(nil)", c);
-    }
-}
-
-/* v24 决定性探针：引擎报 ../mods 0 个，而我们的 [mods:] 证明目录确实在
- * Documents/DoNotStarveTogether/mods 且含 modinfo.lua。本函数用与游戏完全相同的
- * libc 调用（同进程、同 CWD、同 interpose 链）实测 "../mods" 到底解析到哪里。
- *   相对能命中 -> 路径没问题，原因在游戏的枚举/清单逻辑
- *   相对不能而绝对能 -> 缺路径重定向（原版由 libmodmgr 完成） */
 static void dstm_path_diag(void) {
     char cwd[1024];
     if (getcwd(cwd, sizeof cwd)) dstm_log(@"[path] getcwd = %s", cwd);
@@ -1716,7 +1549,7 @@ static void dstm_fetch_manifest_cache(void) {
         } else {
             dstm_log(@"manifest_cache \u5199\u5165\u5931\u8d25: %@", we.localizedDescription);
         }
-    }];
+    }].resume;
 }
 
 static void dstm_fetch_native_manifest(void) {
@@ -1871,7 +1704,6 @@ static void dstm_do_start(id self, id cb, const char *tag) {
             if (i == 2) dstm_mods_diag("start+20s");
             if (i == 0) { dstm_try_bundle_mods("2s"); dstm_mods_diag("start+2s"); dstm_path_diag(); }
             if (i == 2) dstm_path_diag();   /* 引擎跑起来后的 CWD 才是真相 */
-            if (i == 2) { dstm_modpath_probe(); dstm_vzip_dump("start+20s"); }
         });
     }
     ((void (*)(void))(base + 0xa4804UL))();
@@ -2087,15 +1919,17 @@ __attribute__((constructor)) static void dstm_hook_ctor(void) {
     dstm_log(@"cloud hook ctor, base=%@", kBase);
     /* v17: 镜像已全部映射， ctor 里立刻先打一次槽（只比 dstm_log_sha 不安装是个漏洞），
      * 别等 _SDLHostLayerViewController 出现，以先于一切虚拟 zip 计筩。 */
+    {
+        /* v43：v38d 的诊断转储（dstm_scripts_dump.zip, 19MB）是调试遗留，用户设备上要清掉 */
+        NSString *dd = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/DoNotStarveTogether"];
+        NSFileManager *fmc = [NSFileManager defaultManager];
+        for (NSString *n in @[@"dstm_scripts_dump.zip", @"dstm_scripts_dump.part"]) {
+            NSString *p = [dd stringByAppendingPathComponent:n];
+            if ([fmc fileExistsAtPath:p] && [fmc removeItemAtPath:p error:nil])
+                dstm_log(@"v43 清理诊断遗留: 已删除 %@", n);
+        }
+    }
     cm_install_sha_hook();
     dstm_log_sha("ctor");
     dispatch_async(dispatch_get_main_queue(), ^{ dstm_try_install(); });
-    /* v38d 诊断：引擎还没起（要点"启动"才起），此时我们是唯一的 scripts.zip 读者。
-     * 跑在后台队列，失败不影响任何既有流程。 */
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)),
-                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        dstm_log(@"[diag] ctor+4s 开始 v38d 诊断");
-        dstm_vzip_dump("ctor+4s");
-        dstm_modpath_probe();
-    });
 }
