@@ -1785,6 +1785,60 @@ static void dstm_do_start(id self, id cb, const char *tag) {
     ((void (*)(void))(base + 0xa4804UL))();
 }
 
+/* v49：五穿服直连（room_join）。
+ * 原生 room_join 在写 .dstm_auto_join.lua 前有一层「启动前安全校验」，依赖夸克每日
+ * 票据流程留下的状态；我们走云端后该状态永远不成立 —— v48 日志里 9 次 js -> room_join
+ * 没有一次出现 room_join armed，容器里也没有 mods/.dstm_auto_join.lua（原版有，109 B）。
+ * 这里按原版产出的同样格式写 .dstm_auto_join.lua，然后走与 start 相同的原生启动管线
+ * （dstm_do_start 会 reply 空包并调用 0xa4804 启动 + ktex prelaunch 预扫）。
+ * 原版格式：return { ip="…", port=…, password="", ts=…, nonce="<16位hex>", is_pc=false } */
+static void dstm_room_join(id self, id cb, NSDictionary *m) {
+    NSString *ip = [m[@"ip"] isKindOfClass:[NSString class]]
+        ? [(NSString *)m[@"ip"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] : @"";
+    NSInteger port = [m[@"port"] respondsToSelector:@selector(integerValue)] ? [m[@"port"] integerValue] : 10999;
+    NSString *pwd = [m[@"password"] isKindOfClass:[NSString class]] ? (NSString *)m[@"password"] : @"";
+    NSInteger tprof = [m[@"target_profile"] isKindOfClass:[NSNumber class]] ? [m[@"target_profile"] integerValue] : 0;
+    if (!ip.length) {
+        dstm_log(@"room_join: 空 IP 拒绝");
+        dstm_reply(self, cb, @{@"ok": @NO, @"error": @"房间 IP 或端口无效"});
+        return;
+    }
+    if (port <= 0 || port > 65535) port = 10999;
+    uint64_t rnd = 0;
+    for (int i = 0; i < 8; i++) rnd = (rnd << 8) | (uint64_t)(arc4random() & 0xff);
+    NSString *nonce = [NSString stringWithFormat:@"%016llx", (unsigned long long)rnd];
+    long long ts = (long long)[[NSDate date] timeIntervalSince1970];
+    NSString *lua = [NSString stringWithFormat:
+        @"return { ip=\"%@\", port=%ld, password=\"%@\", ts=%lld, nonce=\"%@\", is_pc=%@ }\n",
+        ip, (long)port, pwd, ts, nonce, tprof == 1 ? @"true" : @"false"];
+    NSString *p = [dstm_mods_root() stringByAppendingPathComponent:@".dstm_auto_join.lua"];
+    NSError *we = nil;
+    if (![lua writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:&we]) {
+        dstm_log(@"room_join: 写 .dstm_auto_join.lua 失败: %@", we.localizedDescription);
+        dstm_reply(self, cb, @{@"ok": @NO, @"error": @"写入自动直连载荷失败"});
+        return;
+    }
+    dstm_log(@"room_join armed %@:%ld nonce=%@ (hook w1=1 w2=1)", ip, (long)port, nonce);
+    NSString *reason = nil;
+    if (dstm_manifest_valid_today(&reason)) { dstm_do_start(self, cb, "room_join"); return; }
+    if (!g_token.length) {
+        dstm_log(@"room_join BLOCKED: 清单无效且无 token (%@)", reason);
+        dstm_reply(self, cb, @{@"ok": @NO, @"error": @"请先登录云账号并点「同步」，再启动游戏",
+                               @"need_sync": @YES, @"need_login": @YES});
+        return;
+    }
+    dstm_log(@"room_join gate stale(%@) -> 自动补同步", reason);
+    dstm_fetch_manifest(nil, nil, ^(BOOL ok2, NSDictionary *j2, NSString *err2) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSString *r2 = nil;
+            if (dstm_manifest_valid_today(&r2)) { dstm_do_start(self, cb, "room_join-after-sync"); return; }
+            dstm_log(@"room_join BLOCKED after auto sync: %@", err2 ?: r2);
+            dstm_reply(self, cb, @{@"ok": @NO, @"error": [NSString stringWithFormat:
+                        @"自动同步今日云端清单失败：%@，请手动点「同步」", err2 ?: r2 ?: @"未知原因"], @"need_sync": @YES});
+        });
+    });
+}
+
 static void dstm_handle(id self, SEL _cmd, id msg) {
     if ([msg isKindOfClass:[NSDictionary class]]) {
         NSDictionary *m = (NSDictionary *)msg;
@@ -1798,6 +1852,7 @@ static void dstm_handle(id self, SEL _cmd, id msg) {
             if ([cmd isEqualToString:@"check_updates"]) { dstm_check_updates(self, cb); return; }
             if ([cmd isEqualToString:@"controlled_room_mods"]) { dstm_controlled_room_mods(self, cb, m); return; }
             if ([cmd isEqualToString:@"enable_mods_batch"]) { dstm_enable_mods_batch(self, cb, m); return; }
+            if ([cmd isEqualToString:@"room_join"]) { dstm_room_join(self, cb, m); return; }
             if ([cmd isEqualToString:@"cancel"]) {
                 g_cancel_download = 1;
                 dstm_log(@"cmd cancel -> stop cloud download after current mod");
