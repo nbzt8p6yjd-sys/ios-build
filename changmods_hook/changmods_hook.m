@@ -975,7 +975,7 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
             for (NSString *suf in @[@"", @".disabled", @".off"]) {
                 [fm removeItemAtPath:[dest stringByAppendingString:suf] error:nil];
             }
-            dstm_native_doimport(@[datFile]);
+            dstm_native_doimport(@[[NSURL fileURLWithPath:datFile]]);
             [fm removeItemAtPath:tmpZip error:nil];
             int rc = [fm fileExistsAtPath:dest] ? 1 : 0;
             dstm_log(@"lib_download %@ -> %@ 原生doImport=%d (dat=%lld)", nm, dirName, rc, dsize);
@@ -1096,7 +1096,11 @@ static uintptr_t dstm_libmodmgr_base(void) {
     return 0;
 }
 
-/* v41：原生 doImport —— libmodmgr+0x62820，签名 (NSArray *paths, int scoped, int local)。
+/* v42：原生 doImport —— libmodmgr+0x62820，签名 (NSArray *urls, int scoped, int local)。
+ * v41 传的是 NSString 数组，枚举能过，但函数体随即对每个元素发
+ * -startAccessingSecurityScopedResource（真机异常原文）→ 元素必须是 NSURL。
+ * 原版这条数组就是 documentPicker 的 didPickDocumentsAtURLs: 那批 file URL
+ * （documentPicker:didPickDocumentsAtURLs: → runImport: → 0x10310 block → 0x62820）。
  * v40 传 NSString 直接崩：该函数入口对 x0 做 for-in 枚举
  * （-[NSPathStore2 countByEnumeratingWithState:objects:count:] unrecognized selector）。
  * 对照 _SDLHostLayerViewController::runImport:(0x10198)：它把收到的数组 x19 捕获进 block
@@ -1107,17 +1111,17 @@ static uintptr_t dstm_libmodmgr_base(void) {
  * 走内部函数而不是 JS 层 "import" 命令：后者会弹系统文件选择器（v35 复现过）。 */
 static void dstm_native_doimport(NSArray *datPaths) {
     uintptr_t base = dstm_libmodmgr_base();
-    if (!base) { dstm_log(@"v41 doImport: libmodmgr base NOT FOUND"); return; }
+    if (!base) { dstm_log(@"v42 doImport: libmodmgr base NOT FOUND"); return; }
     void (*fn)(NSArray *, int, int) =
         (void (*)(NSArray *, int, int))(void *)(base + 0x62820UL);
-    dstm_log(@"v41 doImport -> %@", datPaths.lastObject);
+    dstm_log(@"v42 doImport -> %@", datPaths.lastObject);
     @try {
         fn(datPaths, 0, 1);
     } @catch (NSException *e) {
         /* v40 就是这么崩的（NSString 被当数组枚举）。包起来：失败只写日志，不带崩 App。 */
-        dstm_log(@"v41 doImport EXCEPTION %@: %@", e.name, e.reason);
+        dstm_log(@"v42 doImport EXCEPTION %@: %@", e.name, e.reason);
     }
-    dstm_log(@"v41 doImport 返回");
+    dstm_log(@"v42 doImport 返回");
 }
 
 static void dstm_seed_v5_session(uintptr_t base) {
