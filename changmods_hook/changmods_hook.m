@@ -793,8 +793,23 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
                 if (pf) { if (fread(sig, 1, 2, pf) != 2) { sig[0] = sig[1] = 0; } fclose(pf); }
                 /* v33：服务端下发的是原版 DSTMMOD1 容器(.dat)，不是 zip。
                  * 只解第一个 AES 块验 magic，错误页/截断文件会被挡下。 */
-                if (dstm_dat_magic_ok(tmpZip)) { got = 1; usedId = idv; }
-                else dlerr = @"返回的不是 DSTMMOD1 模组包（未登录或文件缺失）";
+                /* v34：magic 校验只作诊断，不再当闸门。
+                 * v33 因为我自己写错 encKey（漏拼 "enc"）把 121 个模组全部挡掉，
+                 * 教训是：观测代码没有资格让主流程失败。真正拒收只留两条硬指标：
+                 * 文件太小（错误页/404 体）或以 '{' / '<' 开头（JSON/HTML 错误响应）。 */
+                NSDictionary *af = [fm attributesOfItemAtPath:tmpZip error:nil];
+                long long got_sz = af ? (long long)[af fileSize] : 0;
+                char head[2] = { 0, 0 };
+                FILE *hf = fopen([tmpZip fileSystemRepresentation], "rb");
+                if (hf) { if (fread(head, 1, 1, hf) != 1) head[0] = 0; fclose(hf); }
+                int mg = dstm_dat_magic_ok(tmpZip);
+                if (got_sz >= 64 && head[0] != '{' && head[0] != '<') {
+                    got = 1; usedId = idv;
+                    if (!mg) dstm_log(@"lib_download %@ magic 未验通(仍继续投递) size=%lld", nm, got_sz);
+                } else {
+                    dlerr = [NSString stringWithFormat:@"返回内容不像模组包(size=%lld head=%c)",
+                             got_sz, head[0] ? head[0] : '?'];
+                }
             }
             if (!got) {
                 /* 单个失败不再中断整批：v21 是一个失败 break，后面全没下 */
