@@ -233,6 +233,72 @@ static int cm_blocked(const char *path, int *err_out)
     return 1;
 }
 
+/* ---- v52: DSTM-ModSync 命令桥 ------------------------------------------------
+ * DSTM 版 scripts/networking.lua 进房缺模组时把 kleifileexists("../mods/.dstm_ms_cmd_*")
+ * 当命令通道用：
+ *   .dstm_ms_cmd_ping                     探测桥是否可用
+ *   .dstm_ms_cmd_begin_<job>              开始一个补齐任务
+ *   .dstm_ms_cmd_add_<job>_<hex(mid@名)>  追加一个要补的模组
+ *   .dstm_ms_cmd_commit_<job>             提交（Lua 要求这次探测返回存在 = ack）
+ *   .dstm_ms_cmd_done_/cancelled_/err_<job>  轮询结果（真实文件）
+ * 原版由 libmodmgr 的 interpose 伪造存在并由其夸克补齐流程处理。我们走云服务器，
+ * 这里抢先接管：命令类探测记队列 + 伪造“存在”，不再落到 libmodmgr 的夸克流程；
+ * 结果类名字不拦，走正常 ../mods 重定向去查 hook 落盘的真实文件。 */
+#define CM_MSQ_SLOTS 128
+#define CM_MSQ_LEN   160
+static char g_msq[CM_MSQ_SLOTS][CM_MSQ_LEN];
+static int  g_msq_r = 0, g_msq_w = 0;
+static pthread_mutex_t g_msq_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* 供 changmods_hook.m 轮询取命令（返回 1 取到，out=文件名 .dstm_ms_cmd_xxx） */
+int cm_mscmd_pop(char *out, int cap)
+{
+    int ok = 0;
+    if (!out || cap <= 0) return 0;
+    pthread_mutex_lock(&g_msq_lock);
+    if (g_msq_r != g_msq_w) {
+        strncpy(out, g_msq[g_msq_r], (size_t)cap - 1);
+        out[cap - 1] = '\0';
+        g_msq_r = (g_msq_r + 1) % CM_MSQ_SLOTS;
+        ok = 1;
+    }
+    pthread_mutex_unlock(&g_msq_lock);
+    return ok;
+}
+
+static void cm_mscmd_push(const char *name)
+{
+    int nw;
+    pthread_mutex_lock(&g_msq_lock);
+    nw = (g_msq_w + 1) % CM_MSQ_SLOTS;
+    if (nw != g_msq_r) {
+        strncpy(g_msq[g_msq_w], name, CM_MSQ_LEN - 1);
+        g_msq[g_msq_w][CM_MSQ_LEN - 1] = '\0';
+        g_msq_w = nw;
+    }
+    pthread_mutex_unlock(&g_msq_lock);
+}
+
+/* 是 ModSync 命令探测就记队列并返回 1（调用方直接伪造成功）；否则 0 */
+static int cm_mscmd_hit(const char *path)
+{
+    const char *b;
+    if (!path) return 0;
+    b = strrchr(path, '/');
+    b = b ? b + 1 : path;
+    if (strncmp(b, ".dstm_ms_cmd_", 13) != 0)
+        return 0;
+    {
+        const char *k = b + 13;
+        if (strncmp(k, "ping", 4) == 0 || strncmp(k, "begin_", 6) == 0 ||
+            strncmp(k, "add_", 4) == 0 || strncmp(k, "commit_", 7) == 0) {
+            cm_mscmd_push(b);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* ---- 1) open / fopen / stat / lstat / access */
 
 /* 0x4000 - 写/创建标志位(O_CREAT|O_WRONLY|O_RDWR = 0x203)直接透传 */
@@ -250,6 +316,8 @@ int my_open(const char *path, int flags, ...)
     }
 
     if ((flags & (O_CREAT | O_WRONLY | O_RDWR)) == 0) {
+        if (cm_mscmd_hit(path))
+            return open("/dev/null", O_RDONLY);
         if (cm_blocked(path, &err)) {
             errno = err;
             return -1;
@@ -268,6 +336,8 @@ FILE *my_fopen(const char *path, const char *mode)
     int err;
 
     if (mode && mode[0] == 'r' && !strchr(mode, '+')) {
+        if (cm_mscmd_hit(path))
+            return fopen("/dev/null", "rb");
         if (cm_blocked(path, &err)) {
             errno = err;
             return NULL;
@@ -287,6 +357,10 @@ int my_stat(const char *path, struct stat *sb)
     struct stat tmp;
     int err, rc;
 
+    if (cm_mscmd_hit(path)) {
+        if (sb) { memset(sb, 0, sizeof(*sb)); sb->st_mode = 0100644; sb->st_nlink = 1; }
+        return 0;
+    }
     if (cm_blocked(path, &err)) {
         errno = err;
         return -1;
@@ -303,6 +377,10 @@ int my_lstat(const char *path, struct stat *sb)
     struct stat tmp;
     int err, rc;
 
+    if (cm_mscmd_hit(path)) {
+        if (sb) { memset(sb, 0, sizeof(*sb)); sb->st_mode = 0100644; sb->st_nlink = 1; }
+        return 0;
+    }
     if (cm_blocked(path, &err)) {
         errno = err;
         return -1;
@@ -320,6 +398,8 @@ int my_access(const char *path, int mode)
     int err, rc;
 
     if ((mode & W_OK) == 0) {
+        if (cm_mscmd_hit(path))
+            return 0;
         if (cm_blocked(path, &err)) {
             errno = err;
             return -1;
