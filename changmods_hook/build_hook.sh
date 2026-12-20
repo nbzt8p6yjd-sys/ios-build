@@ -54,6 +54,7 @@ clang $COMMON -c changmods_sha.c -o changmods_sha.o
 clang -arch arm64 -target arm64-apple-ios12.0 -isysroot "$SDK" \
   -dynamiclib \
   -framework Foundation \
+  -framework Security \
   -lz \
   -install_name '@executable_path/Frameworks/ChangMods.dylib' \
   -undefined dynamic_lookup \
@@ -83,3 +84,6 @@ ls -lh ChangMods.dylib
 # v45：v44 的对齐只在 auth_sync 后跑（那时还没下载，对齐 0 个）→ 下载完成（lib_download
 #   成功回调）与启动前（dstm_do_start）各再对齐一次（dstm_align_from_disk，读
 #   mods/.dstm_cloud_manifest.json 的 120 条 items）。
+
+# v55：设备号存钥匙串（Security.framework，卸载重装不变）→ mm:// 下发 ui.html 时把
+#   window.__DSTM_DEV_ID__ 注入进 </head> 前，UI 登录的 device 优先用它（兜底才用 localStorage）。
