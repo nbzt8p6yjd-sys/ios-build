@@ -1358,9 +1358,13 @@ static int dstm_dat_magic_ok(NSString *path) {
     unsigned char derived[32], mac1[32], ek[32], iv[16], out[16];
     CCHmac(kCCHmacAlgSHA256, kDstmKdf, sizeof kDstmKdf, "dstm-modpack-v2.1", 17, derived);
     CCHmac(kCCHmacAlgSHA256, derived, 32, "dstm2026", 8, mac1);
+    /* v34 修正：encKey = SHA256(mac1 || B1 || "enc")，那 3 个字节 v33 漏了，
+     * 导致密钥错误、magic 永远验不过，把 121 个能正常下载的模组全部挡掉。
+     * 离线用同一份线上文件复现：漏 "enc" 解出 ©Ã…，补上解出 DSTMMOD1。 */
     unsigned char cat[64];
     memcpy(cat, mac1, 32); memcpy(cat + 32, hdr, 16);
-    CC_SHA256(cat, 48, ek);
+    memcpy(cat + 48, "enc", 3);
+    CC_SHA256(cat, 51, ek);
     memcpy(iv, hdr + 16, 16);
     size_t moved = 0;
     CCCryptorStatus cs = CCCrypt(kCCDecrypt, kCCAlgorithmAES, 0, ek, 32, iv,
