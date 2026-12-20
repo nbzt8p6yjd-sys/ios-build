@@ -78,6 +78,7 @@ static void dstm_fetch_native_manifest(void);
 static void dstm_fetch_manifest_cache(void);
 static void dstm_library_add(NSString *dirName, NSString *name, NSString *mid, NSString *uid, NSString *stem);
 static int dstm_align_installed(NSDictionary *mj);
+static int dstm_align_from_disk(void);
 static void dstm_native_doimport(NSArray *datPaths);
 static void dstm_try_bundle_mods(const char *tag);
 
@@ -452,6 +453,17 @@ static int dstm_align_installed(NSDictionary *mj) {
         n++;
     }
     return n;
+}
+
+/* v45：从已落盘的 mods/.dstm_cloud_manifest.json 读 items 再对齐一遍
+ * （auth_sync 那会儿还没下载，所以 v44 的对齐是 0 个；下载完成 / 启动前必须再对齐一次）。 */
+static int dstm_align_from_disk(void) {
+    NSString *mp = [dstm_mods_root() stringByAppendingPathComponent:@".dstm_cloud_manifest.json"];
+    NSData *d = [NSData dataWithContentsOfFile:mp];
+    if (!d) { dstm_log(@"对齐: 找不到 .dstm_cloud_manifest.json"); return -1; }
+    id j = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+    if (![j isKindOfClass:[NSDictionary class]]) return -1;
+    return dstm_align_installed((NSDictionary *)j);
 }
 
 static void dstm_auth_sync(id self, id cb, NSDictionary *msg) {
@@ -1064,6 +1076,10 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
                          okNames, (unsigned long)okNames.count);
                 dstm_fetch_native_manifest();
                 dstm_fetch_manifest_cache();
+                {
+                    int al2 = dstm_align_from_disk();
+                    dstm_log(@"下载后对齐本地已装模组与今日清单: %d 个", al2);
+                }
                 dstm_reply(self, cb, @{@"ok": @YES, @"installed": okNames,
                                        @"cancelled": @(g_cancel_download != 0)});
                 /* v36：不再转交原生 import —— 原生 import 是"从文件App导入"
@@ -1716,6 +1732,7 @@ static void dstm_do_start(id self, id cb, const char *tag) {
     dstm_log(@"start ALLOWED (%@ day=%@ v=%ld) via %s", @"manifest", g_manifest_day,
              (long)g_manifest_version, tag);
     dstm_manifest_migrate();
+    { int al3 = dstm_align_from_disk(); dstm_log(@"启动前对齐本地已装模组与今日清单: %d 个", al3); }
     /* v32：不再调 0xE65D0 —— 它会把原生 unsafedata 映射根(125B)覆盖成 mods(111B) */
     dstm_path_diag();
     NSInteger moved = dstm_migrate_mod_dirs();
