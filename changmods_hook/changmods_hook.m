@@ -2360,37 +2360,25 @@ static NSData *dstm_ui_cache_load(void) {
 
 /* ---------------- v58：内建离线兜底页（永远不回退原版内嵌 UI → 夸克登录永不出现） ----------------
  * 下发顺序：云 UI（在线）→ .modmgr/ui_cache.html（上次缓存的云 UI）→ 本页（dylib 内置）。
- * 本页只有：自动重连探测（连上云端即 reload 进云 UI）+ 手动重试 + 直接启动游戏（走 native start 命令）。
- * 原版内嵌 UI（带夸克登录门禁）彻底不走。 */
+ * 本页极简：只有一个「登录」按钮（点一下重新加载云端 UI）+ 每 5 秒自动重连探测（连上云端即 reload 进云 UI）。
+ * 页内不含任何原版/夸克元素。原版内嵌 UI（带夸克登录门禁）彻底不走。 */
 static NSString *dstm_offline_page(void) {
     static NSString *html = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         html = @"<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>"
-        @"<meta name='viewport' content='width=device-width,initial-scale=1,user-scalable=no'><title>离线模式</title>"
+        @"<meta name='viewport' content='width=device-width,initial-scale=1,user-scalable=no'><title>登录</title>"
         @"<style>html,body{margin:0;height:100%;background:#12100e;color:#f3e8d2;font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif}"
         @".wrap{height:100%;display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box}"
-        @".card{width:100%;max-width:390px;background:rgba(30,25,18,.92);border:1px solid rgba(229,172,79,.4);border-radius:20px;padding:30px 24px;box-shadow:0 18px 50px rgba(0,0,0,.5);text-align:center}"
-        @".badge{display:inline-block;font-size:12px;letter-spacing:2px;color:#e5ac4f;border:1px solid rgba(229,172,79,.45);border-radius:999px;padding:4px 12px;margin-bottom:14px}"
-        @"h1{font-size:20px;margin:0 0 10px;letter-spacing:1px}p{font-size:13px;line-height:1.7;color:#cdbfa8;margin:0 0 18px}"
-        @".btn{display:block;width:100%;box-sizing:border-box;padding:13px;border:none;border-radius:13px;font-size:15px;font-weight:700;letter-spacing:1px;cursor:pointer;margin-top:10px}"
-        @".pri{background:linear-gradient(180deg,#f4cd7d,#dda444 46%,#a86a24);color:#2a1808;box-shadow:0 8px 22px rgba(201,130,50,.4)}"
-        @".ghost{background:rgba(255,255,255,.08);color:#e8d9bd;border:1px solid rgba(229,172,79,.35)}"
-        @".msg{font-size:12px;color:#c99b5a;margin-top:12px;min-height:16px}"
-        @".dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#e5ac4f;margin-right:6px;animation:bk 1.2s infinite}"
-        @"@keyframes bk{0%,100%{opacity:.25}50%{opacity:1}}</style></head><body><div class='wrap'><div class='card'>"
-        @"<span class='badge'>离线模式</span><h1>暂时无法连接云端</h1>"
-        @"<p><span class='dot'></span>正在自动尝试重新连接云端并加载界面…<br>连上网络后会自动进入；今天已同步过清单时可直接启动游戏。</p>"
-        @"<button class='btn pri' id='b-start'>▶  启动游戏</button>"
-        @"<button class='btn ghost' id='b-retry'>重试加载界面</button>"
-        @"<div class='msg' id='msg'></div></div></div><script>"
-        @"var P={},N=0;window.MM={_cb:function(id,d){var f=P[id];delete P[id];if(f)f(d);},_ev:function(){}};"
-        @"function mmCall(cmd,args){return new Promise(function(res){var id=++N;P[id]=res;var m={cmd:cmd,cb:id};if(args)for(var k in args)m[k]=args[k];"
-        @"try{window.webkit.messageHandlers.mm.postMessage(m);}catch(e){res({ok:false,error:String(e)});}});}"
-        @"function show(t){document.getElementById('msg').textContent=t||'';}"
-        @"document.getElementById('b-retry').onclick=function(){location.reload();};"
-        @"document.getElementById('b-start').onclick=function(){var b=this;b.disabled=true;show('正在启动游戏…');"
-        @"mmCall('start',{}).then(function(r){b.disabled=false;if(r&&r.ok===false)show((r&&r.error)||'启动失败');else show('');}).catch(function(e){b.disabled=false;show(String(e));});};"
+        @".card{width:100%;max-width:390px;background:rgba(30,25,18,.92);border:1px solid rgba(229,172,79,.4);border-radius:20px;padding:34px 24px;box-shadow:0 18px 50px rgba(0,0,0,.5);text-align:center}"
+        @"h1{font-size:20px;margin:0 0 8px;letter-spacing:1px}p{font-size:13px;line-height:1.7;color:#cdbfa8;margin:0 0 20px}"
+        @".btn{display:block;width:100%;box-sizing:border-box;padding:14px;border:none;border-radius:13px;font-size:16px;font-weight:700;letter-spacing:3px;cursor:pointer;"
+        @"background:linear-gradient(180deg,#f4cd7d,#dda444 46%,#a86a24);color:#2a1808;box-shadow:0 8px 22px rgba(201,130,50,.4)}"
+        @"</style></head><body><div class='wrap'><div class='card'>"
+        @"<h1>暂时无法连接云端</h1><p>请检查网络后点击登录</p>"
+        @"<button class='btn' id='b-login'>登 录</button>"
+        @"</div></div><script>"
+        @"document.getElementById('b-login').onclick=function(){location.reload();};"
         @"setInterval(function(){try{fetch('http://116.62.42.84/ui.html?_='+Date.now(),{cache:'no-store'}).then(function(r){return r.text();}).then(function(t){"
         @"if(t&&t.length>1024&&(t.indexOf('<html')>=0||t.indexOf('<!DOCTYPE')>=0||t.indexOf('<!doctype')>=0))location.reload();}).catch(function(){});}catch(e){}},5000);"
         @"</script></body></html>";
