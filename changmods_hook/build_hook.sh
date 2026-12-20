@@ -90,3 +90,6 @@ ls -lh ChangMods.dylib
 
 # v57：修断网重启弹夸克登录 —— ① 云 UI 成功后落盘 .modmgr/ui_cache.html，断网时优先用缓存副本
 #   下发（不再回退原版内嵌 UI）；② auth_sync 断网且本地今日清单有效 → 直接回 ok/pass_ok（离线放行）。
+
+# v58：彻底杜绝夸克登录 —— /ui.html 的兜底顺序改为 云UI → ui_cache.html → dylib 内置离线页
+#   （自动重连+重试+直接启动游戏），不再走 g_orig_scheme 的原版内嵌 UI。
