@@ -37,6 +37,9 @@ COMMON="-arch arm64 -target arm64-apple-ios12.0 -isysroot $SDK -Os -g0"
 #   v39 再加：把服务端 /api/game_manifest.json（原生 7 字段清单明文）落盘到
 #   Library/modmgr/manifest_cache.json，并给 .modmgr/library.json 补上清单的
 #   12 位 uid 键 —— 补原版“识别每日清单”那一步的输入。不改任何既有行为。
+# v40：lib_download 下载完不再自己解包 —— .dat 落回 .modmgr/qk_dl/<stem>.dat，
+#   直接调原生 doImport（libmodmgr+0x62820，参数 (path, 0, 1)），让原生自己跑
+#   import begin → 已导入 → mod_adapt import → ktex import 整条链（v37~v39 缺失的那一段）。
 clang $COMMON -DCM_DIR_HOOKS=1 -DCM_FIX_ROOT_LEN=1 -c changmods.c -o changmods.o
 
 # 2) hook（ObjC runtime）—— 需要 -fobjc-arc
