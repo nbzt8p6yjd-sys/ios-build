@@ -1966,6 +1966,235 @@ static void dstm_room_join(id self, id cb, NSDictionary *m) {
     });
 }
 
+
+/* ============================================================================
+ * v52：进房缺模组「一键云端补齐」（DSTM-ModSync）
+ * 协议（来自 DSTM 版 scripts/networking.lua，读自 scripts.zip 的 networking.lua）：
+ *   - 客户端缺服务器模组时先探 kleifileexists("../mods/.dstm_ms_cmd_ping")，存在才走这条路
+ *   - 弹窗「缺少服务器模组 … 一键云端补齐」→ Lua 探 begin_<job> / add_<job>_<hex("mid@名")> /
+ *     commit_<job>（commit 必须返回存在当 ack）→ 每 0.15s 探 done_/cancelled_/err_<job>
+ *   - 探到 done_ 后：enable_server_mods → TheNet:ServerModsDownloadCompleted(true) 进房
+ *     （若预连接已超时则用 __DSTM_LAST_JOIN_INFO 的 ip/port 重连）
+ * 原版由 libmodmgr 的夸克补齐负责（所以会出现「尚未登录夸克网盘」）。v52 我们在
+ * changmods.c 的 interpose 里抢先接管这些探测，命令进队列，这里按队列执行云端下载。
+ * ========================================================================== */
+extern int cm_mscmd_pop(char *out, int cap);
+
+static NSMutableArray *g_ms_tokens = nil;
+static NSString     *g_ms_job = nil;
+static NSMutableSet *g_ms_finished = nil;
+static int           g_ms_busy = 0;
+
+/* 在已落盘的今日云端清单里按 mid 选条目；同 mid 多版本时按名字/标题相近优先 */
+static NSDictionary *dstm_ms_pick_item(NSString *mid, NSString *title) {
+    NSData *d = [NSData dataWithContentsOfFile:dstm_manifest_path()];
+    NSDictionary *j = d ? dstm_json(d) : nil;
+    NSArray *items = [j[@"items"] isKindOfClass:[NSArray class]] ? j[@"items"] : nil;
+    NSDictionary *first = nil;
+    for (id it in items) {
+        if (![it isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *di = (NSDictionary *)it;
+        NSString *m = [di[@"mid"] isKindOfClass:[NSString class]] ? di[@"mid"] : @"";
+        if (![m isEqualToString:mid]) continue;
+        if (!first) first = di;
+        NSString *nm = [di[@"n"] isKindOfClass:[NSString class]] ? di[@"n"] : @"";
+        if (title.length && nm.length &&
+            ([nm isEqualToString:title] || [nm rangeOfString:title].location != NSNotFound ||
+             [title rangeOfString:nm].location != NSNotFound))
+            return di;
+    }
+    return first;
+}
+
+/* 从云服务器下载一个清单条目并导入（与 lib_download 单条同一条链路）；成功返回 nil，失败返回原因 */
+static NSString *dstm_ms_install(NSDictionary *d) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *zs = [d[@"zp"] isKindOfClass:[NSString class]] ? d[@"zp"] : @"";
+    NSString *um = [d[@"u"] isKindOfClass:[NSString class]] ? d[@"u"] : @"";
+    NSString *md = [d[@"mid"] isKindOfClass:[NSString class]] ? d[@"mid"] : @"";
+    NSString *nm = [d[@"n"] isKindOfClass:[NSString class]] ? d[@"n"] : (zs.length ? zs : md);
+    NSString *tokq = dstm_tok_query();
+    NSString *modsRoot = dstm_mods_root();
+    [fm createDirectoryAtPath:modsRoot withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *dirName = dstm_dir_name(nm, md, um, zs);
+    NSString *dest = [modsRoot stringByAppendingPathComponent:dirName];
+    if (dstm_is_mod_dir(modsRoot, dirName)) {
+        dstm_log(@"[modsync] %@ 已在本地，跳过下载", dirName);
+        return nil;
+    }
+    NSString *tmpZip = [NSTemporaryDirectory() stringByAppendingPathComponent:@"dstm_ms_mod.dat"];
+    NSString *cands[4] = { zs, md, um, nm };
+    NSString *dlerr = nil, *usedId = nil;
+    int got = 0;
+    for (int ci = 0; ci < 4 && !got; ci++) {
+        NSString *idv = cands[ci];
+        if (![idv isKindOfClass:[NSString class]] || !idv.length) continue;
+        int dup = 0;
+        for (int pj = 0; pj < ci; pj++)
+            if ([idv isEqualToString:cands[pj]]) { dup = 1; break; }
+        if (dup) continue;
+        NSString *enc = [idv stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLPathAllowedCharacterSet]];
+        NSString *url = [NSString stringWithFormat:@"%@/api/game_download/%@%@", kBase, enc, tokq];
+        [fm removeItemAtPath:tmpZip error:nil];
+        if (!dstm_dl_to_file(url, tmpZip, &dlerr)) continue;
+        NSDictionary *af = [fm attributesOfItemAtPath:tmpZip error:nil];
+        long long got_sz = af ? (long long)[af fileSize] : 0;
+        char head[2] = { 0, 0 };
+        FILE *hf = fopen([tmpZip fileSystemRepresentation], "rb");
+        if (hf) { if (fread(head, 1, 1, hf) != 1) head[0] = 0; fclose(hf); }
+        int mg = dstm_dat_magic_ok(tmpZip);
+        if (got_sz >= 64 && head[0] != '{' && head[0] != '<') {
+            got = 1; usedId = idv;
+            if (!mg) dstm_log(@"[modsync] %@ magic 未验通(仍继续) size=%lld", nm, got_sz);
+        } else {
+            dlerr = [NSString stringWithFormat:@"返回内容不像模组包(size=%lld)", got_sz];
+        }
+    }
+    if (!got) {
+        [fm removeItemAtPath:tmpZip error:nil];
+        dstm_log(@"[modsync] 下载失败 %@: %@", nm, dlerr ?: @"?");
+        return [NSString stringWithFormat:@"下载「%@」失败：%@", nm, dlerr ?: @"未知错误"];
+    }
+    NSDictionary *fi = [fm attributesOfItemAtPath:tmpZip error:nil];
+    long long dsize = fi ? [fi fileSize] : 0;
+    NSString *stem = (zs.length ? zs : usedId);
+    NSString *docsDir = [modsRoot stringByDeletingLastPathComponent];
+    NSString *qkdl = [docsDir stringByAppendingPathComponent:@".modmgr/qk_dl"];
+    [fm createDirectoryAtPath:qkdl withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *datFile = [qkdl stringByAppendingPathComponent:[stem stringByAppendingString:@".dat"]];
+    [fm removeItemAtPath:datFile error:nil];
+    BOOL moved = [fm moveItemAtPath:tmpZip toPath:datFile error:nil];
+    if (!moved) { [fm copyItemAtPath:tmpZip toPath:datFile error:nil]; moved = [fm fileExistsAtPath:datFile]; }
+    if (!moved) {
+        [fm removeItemAtPath:tmpZip error:nil];
+        dstm_log(@"[modsync] 落盘失败 %@", nm);
+        return [NSString stringWithFormat:@"落盘「%@」失败", nm];
+    }
+    for (NSString *suf in @[@"", @".disabled", @".off"]) {
+        [fm removeItemAtPath:[dest stringByAppendingString:suf] error:nil];
+    }
+    dstm_native_doimport(@[[NSURL fileURLWithPath:datFile]]);
+    [fm removeItemAtPath:tmpZip error:nil];
+    int rc = [fm fileExistsAtPath:dest] ? 1 : 0;
+    dstm_log(@"[modsync] %@ -> %@ 原生doImport=%d (dat=%lld)", nm, dirName, rc, dsize);
+    if (rc <= 0) {
+        NSString *inner = [NSTemporaryDirectory() stringByAppendingPathComponent:@"dstm_mod_inner.zip"];
+        [fm removeItemAtPath:inner error:nil];
+        if (!dstm_dat_unpack(datFile, inner)) {
+            [fm removeItemAtPath:datFile error:nil];
+            dstm_log(@"[modsync] 解包失败 %@ (%lld)", nm, dsize);
+            return [NSString stringWithFormat:@"解包「%@」失败", nm];
+        }
+        rc = dstm_zip_extract([inner fileSystemRepresentation], [dest fileSystemRepresentation]);
+        [fm removeItemAtPath:inner error:nil];
+        [fm removeItemAtPath:datFile error:nil];
+        dstm_log(@"[modsync] 回退自解包 %@ -> %@ rc=%d", nm, dirName, rc);
+        if (rc <= 0) return [NSString stringWithFormat:@"解压「%@」失败", nm];
+    }
+    dstm_fix_single_root(dest);
+    dstm_write_marker(dest, (usedId.length ? usedId : md), nm);
+    NSString *muid = dstm_manifest_uid(md, nm, stem);
+    dstm_library_add(dirName, nm, md, (muid.length ? muid : um), nil);
+    dstm_log(@"[modsync] %@ 安装完成 -> %@", nm, dirName);
+    return nil;
+}
+
+/* 执行一次补齐任务：tokens = ["mid@title", ...] */
+static void dstm_modsync_run(NSString *job, NSArray *toks) {
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSMutableArray *fails = [NSMutableArray array];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *modsRoot = dstm_mods_root();
+        for (NSString *tok in toks) {
+            if (![tok isKindOfClass:[NSString class]] || !tok.length) continue;
+            NSString *mid = tok, *title = @"";
+            NSRange r = [tok rangeOfString:@"@"];
+            if (r.location != NSNotFound) {
+                mid = [tok substringToIndex:r.location];
+                title = [tok substringFromIndex:r.location + 1];
+            }
+            NSDictionary *it = dstm_ms_pick_item(mid, title);
+            if (!it) {
+                dstm_log(@"[modsync] 清单里没有 %@（%@）", mid, title);
+                [fails addObject:[NSString stringWithFormat:@"云端清单里没有 %@", mid]];
+                continue;
+            }
+            NSString *err = dstm_ms_install(it);
+            if (err) [fails addObject:err];
+        }
+        if (fails.count == 0) dstm_refresh_modsettings();
+        /* 成败都写 done_<job>：成功时 Lua 落盘校验通过直接进房；失败时 Lua 的落盘校验
+         * 会给出「模组落盘校验未通过：<名>」的中文提示（不走原生 err_ 文案，避免出现夸克字样）。 */
+        NSString *fp = [modsRoot stringByAppendingPathComponent:
+                        [NSString stringWithFormat:@".dstm_ms_cmd_done_%@", job]];
+        [@"ok" writeToFile:fp atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        dstm_log(@"[modsync] job=%@ 结束: tokens=%lu fails=%lu -> %@",
+                 job, (unsigned long)toks.count, (unsigned long)fails.count, fp.lastPathComponent);
+        if (fails.count) dstm_log(@"[modsync] fails: %@", [fails componentsJoinedByString:@" | "]);
+        g_ms_busy = 0;
+    });
+}
+
+static void dstm_modsync_poll(void) {
+    char buf[256];
+    while (cm_mscmd_pop(buf, sizeof(buf))) {
+        NSString *name = [NSString stringWithUTF8String:buf];
+        if (!name.length || name.length <= 13) continue;
+        NSString *rest = [name substringFromIndex:13];   /* 去掉 ".dstm_ms_cmd_" */
+        if ([rest hasPrefix:@"begin_"]) {
+            NSString *job = [rest substringFromIndex:6];
+            if (!g_ms_job || ![g_ms_job isEqualToString:job]) {
+                g_ms_job = job;
+                g_ms_tokens = [NSMutableArray array];
+            }
+            dstm_log(@"[modsync] begin job=%@", job);
+        } else if ([rest hasPrefix:@"add_"]) {
+            NSString *tail = [rest substringFromIndex:4];   /* <job>_<hex> */
+            NSRange us = [tail rangeOfString:@"_"];
+            if (us.location == NSNotFound) continue;
+            NSString *job = [tail substringToIndex:us.location];
+            NSString *hex = [tail substringFromIndex:us.location + 1];
+            if (!g_ms_job || ![g_ms_job isEqualToString:job]) {
+                g_ms_job = job;
+                g_ms_tokens = [NSMutableArray array];
+            }
+            NSMutableData *bd = [NSMutableData data];
+            for (NSUInteger i = 0; i + 1 < hex.length; i += 2) {
+                unsigned b = 0;
+                NSScanner *sc = [NSScanner scannerWithString:[hex substringWithRange:NSMakeRange(i, 2)]];
+                if (![sc scanHexInt:&b]) b = 0;
+                unsigned char c = (unsigned char)b;
+                [bd appendBytes:&c length:1];
+            }
+            NSString *tok = [[NSString alloc] initWithData:bd encoding:NSUTF8StringEncoding];
+            if (tok.length && ![g_ms_tokens containsObject:tok]) [g_ms_tokens addObject:tok];
+            dstm_log(@"[modsync] add job=%@ token=%@", job, tok ?: @"?");
+        } else if ([rest hasPrefix:@"commit_"]) {
+            NSString *job = [rest substringFromIndex:7];
+            if (!g_ms_finished) g_ms_finished = [NSMutableSet set];
+            if ([g_ms_finished containsObject:job]) continue;
+            [g_ms_finished addObject:job];
+            NSArray *toks = (g_ms_job && [g_ms_job isEqualToString:job]) ? [g_ms_tokens copy] : @[];
+            dstm_log(@"[modsync] commit job=%@ tokens=%lu -> 云端补齐", job, (unsigned long)toks.count);
+            dstm_modsync_run(job, toks);
+        }
+    }
+}
+
+static void dstm_modsync_timer_start(void) {
+    static int started = 0;
+    static dispatch_source_t timer = NULL;
+    if (started) return;
+    started = 1;
+    dispatch_queue_t q = dispatch_queue_create("dstm.modsync", DISPATCH_QUEUE_SERIAL);
+    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0),
+                              (uint64_t)250 * NSEC_PER_MSEC, (uint64_t)80 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{ dstm_modsync_poll(); });
+    dispatch_resume(timer);
+    dstm_log(@"[modsync] 云端补齐桥已启动 (poll 250ms)");
+}
+
 static void dstm_handle(id self, SEL _cmd, id msg) {
     if ([msg isKindOfClass:[NSDictionary class]]) {
         NSDictionary *m = (NSDictionary *)msg;
@@ -1979,6 +2208,24 @@ static void dstm_handle(id self, SEL _cmd, id msg) {
             if ([cmd isEqualToString:@"check_updates"]) { dstm_check_updates(self, cb); return; }
             if ([cmd isEqualToString:@"controlled_room_mods"]) { dstm_controlled_room_mods(self, cb, m); return; }
             if ([cmd isEqualToString:@"enable_mods_batch"]) { dstm_enable_mods_batch(self, cb, m); return; }
+            if ([cmd isEqualToString:@"et_join_room"] || [cmd isEqualToString:@"nya_join_room"]) {
+                /* v52：原生 et_join_room / nya_join_room 在内部用 C 调用再派发一次 room_join，
+                 * 绕过本 hook；而 native room_join 的「启动前安全校验」依赖夸克每日票据
+                 * （走云服务器后永不成立）→ 调用方只拿到错误，UI 弹「无法秒进组内房间」。
+                 * 这里直接拿 vip/port/password/target_profile 走我们自己的 room_join：
+                 * 写同格式 .dstm_auto_join.lua → 与 start 相同的原生启动管线。
+                 * 原生多做的只是 EasyTier port_forward(127.0.0.1→vip:port)；组网隧道是
+                 * L3，直连 vip 即可（v49 五穿外部 IP 直连已验证同一条链路）。 */
+                NSMutableDictionary *mj = [NSMutableDictionary dictionary];
+                id ipv = m[@"vip"] ?: m[@"ip"];
+                mj[@"ip"] = [ipv isKindOfClass:[NSString class]] ? ipv : @"";
+                mj[@"port"] = m[@"port"] ?: @10999;
+                mj[@"password"] = m[@"password"] ?: @"";
+                mj[@"target_profile"] = m[@"target_profile"] ?: @0;
+                dstm_log(@"cmd %@ -> hook room_join (vip=%@ port=%@)", cmd, mj[@"ip"], mj[@"port"]);
+                dstm_room_join(self, cb, mj);
+                return;
+            }
             if ([cmd isEqualToString:@"room_join"]) { dstm_room_join(self, cb, m); return; }
             if ([cmd isEqualToString:@"cancel"]) {
                 g_cancel_download = 1;
@@ -2189,5 +2436,6 @@ __attribute__((constructor)) static void dstm_hook_ctor(void) {
     }
     cm_install_sha_hook();
     dstm_log_sha("ctor");
+    dstm_modsync_timer_start();
     dispatch_async(dispatch_get_main_queue(), ^{ dstm_try_install(); });
 }
