@@ -501,6 +501,25 @@ static void dstm_auth_sync(id self, id cb, NSDictionary *msg) {
         NSDictionary *j = err ? nil : dstm_json(data);
         if (err) {
             dstm_log(@"auth_sync network error: %@", err.localizedDescription);
+            /* v57：断网离线 —— 本地今日云端清单有效（今天已同步过）→ 直接按「已同步」回包，全天离线可启动。
+             * 之前这里只回 ok:NO → 云 UI 弹「今日清单同步未完成」；现在按本地清单离线放行。 */
+            NSString *oreason = nil;
+            if (dstm_manifest_valid_today(&oreason)) {
+                NSDictionary *mj = dstm_json([NSData dataWithContentsOfFile:dstm_manifest_path()]);
+                NSString *oday = [mj[@"day"] isKindOfClass:[NSString class]] ? mj[@"day"] : (g_manifest_day ?: @"");
+                NSString *ouid = [mj[@"uid"] isKindOfClass:[NSString class]] ? mj[@"uid"] : kNick;
+                NSString *otk = [mj[@"ticket"] isKindOfClass:[NSString class]] ? mj[@"ticket"] : @"";
+                NSInteger ocnt = [mj[@"catalog_count"] isKindOfClass:[NSNumber class]] ? [mj[@"catalog_count"] integerValue] : 0;
+                NSInteger mitems = [mj[@"count"] isKindOfClass:[NSNumber class]] ? [mj[@"count"] integerValue] : 0;
+                NSInteger mver = [mj[@"version"] isKindOfClass:[NSNumber class]] ? [mj[@"version"] integerValue] : 0;
+                dstm_log(@"auth_sync OFFLINE OK: 本地今日清单有效 day=%@ v=%ld items=%ld -> 离线放行（不联网）", oday, (long)mver, (long)mitems);
+                dstm_reply(self, cb, @{@"ok": @YES, @"logged": @YES, @"pass_ok": @YES, @"pass_date": oday,
+                                       @"nick": ouid, @"ticket": otk, @"catalog_count": @(ocnt),
+                                       @"manifest_day": oday, @"manifest_version": @(mver),
+                                       @"manifest_count": @(mitems), @"offline": @YES});
+                return;
+            }
+            dstm_log(@"auth_sync offline but local manifest invalid today: %@", oreason ?: @"?");
             dstm_reply(self, cb, @{@"ok": @NO, @"error": [NSString stringWithFormat:@"云服务器连接失败：%@", err.localizedDescription ?: @"timeout"]});
             return;
         }
@@ -2315,6 +2334,30 @@ static NSString *dstm_device_id(void) {
     return cached.length ? cached : nil;
 }
 
+/* ---------------- v57：云 UI 本地缓存（断网仍然用云 UI，不回退会弹夸克登录的原版内嵌 UI） ----------------
+ * v55 真机事故（23:14:15）：断网 → "cloud ui fetch failed -> fallback embedded ui"
+ *   = 原版内嵌 UI（带夸克登录门禁）→ 界面弹「请登录夸克」/ js -> qk_login_app。
+ * 修法：每次成功拿到云 UI 就原样落盘 .modmgr/ui_cache.html；断网时优先用缓存副本下发。
+ * 缓存也没有（从没联网成功过）才回退原版内嵌 UI。 */
+static NSString *dstm_ui_cache_path(void) {
+    NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/DoNotStarveTogether"];
+    NSString *stage = [docs stringByAppendingPathComponent:@".modmgr"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:stage withIntermediateDirectories:YES attributes:nil error:nil];
+    return [stage stringByAppendingPathComponent:@"ui_cache.html"];
+}
+static void dstm_ui_cache_save(NSData *data) {
+    if (data.length < 1024) return;
+    @try {
+        NSError *e = nil;
+        if (![data writeToFile:dstm_ui_cache_path() options:NSDataWritingAtomic error:&e])
+            dstm_log(@"ui cache save failed: %@", e.localizedDescription ?: @"?");
+    } @catch (NSException *ex) { dstm_log(@"ui cache save exception: %@", ex); }
+}
+static NSData *dstm_ui_cache_load(void) {
+    @try { return [NSData dataWithContentsOfFile:dstm_ui_cache_path()]; }
+    @catch (NSException *ex) { return nil; }
+}
+
 /* 把 window.__DSTM_DEV_ID__ 注入到云 UI 的 </head> 前（只注入到云 UI；失败原样下发不阻断） */
 static NSData *dstm_inject_device_id(NSData *data) {
     NSString *did = dstm_device_id();
@@ -2355,6 +2398,7 @@ static void dstm_start_scheme(id self, SEL _cmd, id webView, id task) {
                             good = NO;
                         }
                     }
+                    if (good) dstm_ui_cache_save(data);   /* v57：云 UI 落盘缓存，断网时用 */
                     dispatch_async(dispatch_get_main_queue(), ^{
                         if (good) {
                             @try {
@@ -2379,9 +2423,30 @@ static void dstm_start_scheme(id self, SEL _cmd, id webView, id task) {
                                 dstm_log(@"cloud ui deliver exception: %@", e);
                             }
                         } else {
-                            dstm_log(@"cloud ui fetch failed: %@ -> fallback embedded ui",
-                                     err ? err.localizedDescription : @"bad body");
-                            if (g_orig_scheme) ((void (*)(id, SEL, id, id))g_orig_scheme)(self, _cmd, webView, task);
+                            /* v57：断网 → 先用本地缓存的云 UI（上次成功拉取的那份），别回退到原版内嵌 UI（弹夸克登录） */
+                            NSData *cached = dstm_ui_cache_load();
+                            if (cached.length > 1024) {
+                                @try {
+                                    NSData *outData = cached;
+                                    @try { outData = dstm_inject_device_id(cached) ?: cached; } @catch (NSException *ie2) {}
+                                    NSURLResponse *r = [[NSURLResponse alloc] initWithURL:url
+                                                                                 MIMEType:@"text/html"
+                                                                    expectedContentLength:(NSInteger)outData.length
+                                                                     textEncodingName:@"utf-8"];
+                                    [task didReceiveResponse:r];
+                                    [task didReceiveData:outData];
+                                    [task didFinish];
+                                    dstm_log(@"cloud ui fetch failed: %@ -> served CACHED ui: %lu bytes",
+                                             err ? err.localizedDescription : @"bad body", (unsigned long)outData.length);
+                                } @catch (NSException *e) {
+                                    dstm_log(@"cached ui deliver exception: %@ -> fallback embedded ui", e);
+                                    if (g_orig_scheme) ((void (*)(id, SEL, id, id))g_orig_scheme)(self, _cmd, webView, task);
+                                }
+                            } else {
+                                dstm_log(@"cloud ui fetch failed: %@ -> no cache -> fallback embedded ui",
+                                         err ? err.localizedDescription : @"bad body");
+                                if (g_orig_scheme) ((void (*)(id, SEL, id, id))g_orig_scheme)(self, _cmd, webView, task);
+                            }
                         }
                     });
                 }] resume];
