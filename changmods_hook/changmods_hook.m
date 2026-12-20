@@ -17,6 +17,7 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <WebKit/WebKit.h>
+#import <Security/Security.h>
 #import <zlib.h>
 #import <CommonCrypto/CommonCrypto.h>
 #import <CommonCrypto/CommonHMAC.h>
@@ -2268,6 +2269,69 @@ static void dstm_handle(id self, SEL _cmd, id msg) {
     if (g_orig_handle) ((void (*)(id, SEL, id))g_orig_handle)(self, _cmd, msg);
 }
 
+/* ---------------- v55：设备标识放钥匙串（卸载重装不变） ----------------
+ * 登录页 JS 的 device 优先用 window.__DSTM_DEV_ID__（下面的 dstm_start_scheme 把本函数
+ * 取到的号注入进 ui.html）；旧版/兜底才用 localStorage 的 dstm_device_id。
+ * 钥匙串条目不随 App 卸载清除：删了 App 重装，拿到的还是同一个号。
+ * 自助改密不解绑（服务端 v55）；换真机才需要管理员后台「解绑设备」。 */
+static NSString *dstm_device_id(void) {
+    static NSString *cached = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSDictionary *q = @{ (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                             (__bridge id)kSecAttrService: @"dstm.cloud.device",
+                             (__bridge id)kSecAttrAccount: @"device_id",
+                             (__bridge id)kSecReturnData: @YES,
+                             (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne };
+        CFTypeRef res = NULL;
+        OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, &res);
+        NSString *v = nil;
+        if (st == errSecSuccess && res) {
+            NSData *d = (__bridge_transfer NSData *)res;
+            v = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+            if (v.length < 8) v = nil;
+        }
+        if (!v) {
+            unsigned char rnd[12];
+            arc4random_buf(rnd, sizeof rnd);
+            NSMutableString *h = [NSMutableString stringWithString:@"k"];
+            for (int i = 0; i < 12; i++) [h appendFormat:@"%02x", rnd[i]];
+            v = [h copy];
+            NSDictionary *add = @{ (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                                   (__bridge id)kSecAttrService: @"dstm.cloud.device",
+                                   (__bridge id)kSecAttrAccount: @"device_id",
+                                   (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlock,
+                                   (__bridge id)kSecValueData: [v dataUsingEncoding:NSUTF8StringEncoding] };
+            OSStatus a = SecItemAdd((__bridge CFDictionaryRef)add, NULL);
+            dstm_log(@"keychain device id: created (SecItemAdd=%ld)", (long)a);
+            if (a != errSecSuccess && a != errSecDuplicateItem) {
+                /* 钥匙串不可用（极少见）：退回内存号，功能不受阻，只是重装会变 */
+            }
+        } else {
+            dstm_log(@"keychain device id: loaded (%lu chars)", (unsigned long)v.length);
+        }
+        cached = v ?: @"";
+    });
+    return cached.length ? cached : nil;
+}
+
+/* 把 window.__DSTM_DEV_ID__ 注入到云 UI 的 </head> 前（只注入到云 UI；失败原样下发不阻断） */
+static NSData *dstm_inject_device_id(NSData *data) {
+    NSString *did = dstm_device_id();
+    if (!did.length || !data.length) return data;
+    NSString *html = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!html.length) return data;
+    NSString *inj = [NSString stringWithFormat:@"<script>window.__DSTM_DEV_ID__='%@';</script>", did];
+    NSRange hr = [html rangeOfString:@"</head>" options:NSCaseInsensitiveSearch];
+    NSString *out = nil;
+    if (hr.location != NSNotFound)
+        out = [html stringByReplacingCharactersInRange:hr withString:[inj stringByAppendingString:@"</head>"]];
+    else
+        out = [inj stringByAppendingString:html];
+    NSData *nd = [out dataUsingEncoding:NSUTF8StringEncoding];
+    return nd.length ? nd : data;
+}
+
 /* ---------------- mm:// 资源拦截：ui.html 走云服务器 ---------------- */
 static void dstm_start_scheme(id self, SEL _cmd, id webView, id task) {
     @try {
@@ -2294,14 +2358,23 @@ static void dstm_start_scheme(id self, SEL _cmd, id webView, id task) {
                     dispatch_async(dispatch_get_main_queue(), ^{
                         if (good) {
                             @try {
+                                /* v55：把钥匙串设备号注入页面（window.__DSTM_DEV_ID__），登录时优先使用 */
+                                NSData *outData = data;
+                                int devInj = 0;
+                                @try {
+                                    NSData *nd = dstm_inject_device_id(data);
+                                    if (nd.length) { outData = nd; devInj = (nd.length != data.length); }
+                                } @catch (NSException *ie) {
+                                    dstm_log(@"device id inject exception: %@", ie);
+                                }
                                 NSURLResponse *r = [[NSURLResponse alloc] initWithURL:url
                                                                              MIMEType:@"text/html"
-                                                                expectedContentLength:(NSInteger)data.length
+                                                                expectedContentLength:(NSInteger)outData.length
                                                                  textEncodingName:@"utf-8"];
                                 [task didReceiveResponse:r];
-                                [task didReceiveData:data];
+                                [task didReceiveData:outData];
                                 [task didFinish];
-                                dstm_log(@"cloud ui served: %lu bytes", (unsigned long)data.length);
+                                dstm_log(@"cloud ui served: %lu bytes (device=%d)", (unsigned long)outData.length, devInj);
                             } @catch (NSException *e) {
                                 dstm_log(@"cloud ui deliver exception: %@", e);
                             }
