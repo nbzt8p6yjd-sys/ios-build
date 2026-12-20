@@ -753,8 +753,11 @@ static int dstm_dat_unpack(NSString *dat, NSString *zipOut) {
     long long fsz = ftell(f);
     if (fsz < 128) { fclose(f); return 0; }
     fseek(f, 0, SEEK_SET);
-    unsigned char hdr[48];
-    if (fread(hdr, 1, 48, f) != 48) { fclose(f); return 0; }
+    /* 只能读 32 字节（B1+B2）：密文从偏移 32 开始。v36 读成 48 字节 → 文件指针
+     * 停在 48，解密流从第 2 个密文块起跑（CBC 链断）→ 首块永远不是 "DSTMMOD1"，
+     * 于是报"解密不通过"。已用同一份 .dat 离线复现（32→DSTMMOD1，48→乱码）。 */
+    unsigned char hdr[32];
+    if (fread(hdr, 1, 32, f) != 32) { fclose(f); return 0; }
     unsigned char derived[32], mac1[32], cat[64], enc[32];
     CCHmac(kCCHmacAlgSHA256, kDstmKdf, sizeof kDstmKdf, "dstm-modpack-v2.1", 17, derived);
     CCHmac(kCCHmacAlgSHA256, derived, 32, "dstm2026", 8, mac1);
@@ -764,7 +767,7 @@ static int dstm_dat_unpack(NSString *dat, NSString *zipOut) {
     if (CCCryptorCreate(kCCDecrypt, kCCAlgorithmAES, 0, enc, 32, hdr + 16, &cr) != kCCSuccess) { fclose(f); return 0; }
     FILE *o = fopen([zipOut fileSystemRepresentation], "wb");
     if (!o) { CCCryptorRelease(cr); fclose(f); return 0; }
-    unsigned char in[131072], out[131104];
+    unsigned char in[65536], out[65552];   /* 64KB streaming, GCD thread stack is 512KB */
     long long left = fsz - 32 - 32, written = 0, skip = 12;
     size_t moved = 0;
     unsigned int zlen = 0;
@@ -791,7 +794,12 @@ static int dstm_dat_unpack(NSString *dat, NSString *zipOut) {
         if (written >= (long long)zlen) break;
     }
     fclose(o); CCCryptorRelease(cr); fclose(f);
-    return (seen && written == (long long)zlen) ? 1 : 0;
+    if (!(seen && written == (long long)zlen)) {
+        dstm_log(@"[unpack] FAIL seen=%d written=%lld zlen=%u fsz=%lld left=%lld", seen, written, zlen, fsz, left);
+        return 0;
+    }
+    dstm_log(@"[unpack] OK zlen=%u (dat=%lld)", zlen, fsz);
+    return 1;
 }
 
 /* 原版 .modmgr/library.json 的键是「显示名 / 夸克uid / mid / 目录名」→ [目录名]。
