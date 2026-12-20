@@ -40,7 +40,7 @@ COMMON="-arch arm64 -target arm64-apple-ios12.0 -isysroot $SDK -Os -g0"
 # v40：lib_download 下载完不再自己解包 —— .dat 落回 .modmgr/qk_dl/<stem>.dat，
 #   直接调原生 doImport（libmodmgr+0x62820，参数 (path, 0, 1)），让原生自己跑
 #   import begin → 已导入 → mod_adapt import → ktex import 整条链（v37~v39 缺失的那一段）。
-clang $COMMON -DCM_DIR_HOOKS=1 -DCM_FIX_ROOT_LEN=1 -c changmods.c -o changmods.o
+clang $COMMON -DCM_FIX_ROOT_LEN=1 -c changmods.c -o changmods.o
 
 # 2) hook（ObjC runtime）—— 需要 -fobjc-arc
 clang $COMMON -fobjc-arc -c changmods_hook.m -o changmods_hook.o
