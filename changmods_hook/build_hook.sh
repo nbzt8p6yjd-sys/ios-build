@@ -27,6 +27,13 @@ COMMON="-arch arm64 -target arm64-apple-ios12.0 -isysroot $SDK -Os -g0"
 # v33：回到零 interpose 基线（= v30/v28 真机验证过：能进游戏、不闪退）。
 # v29/v32 接管 open/fopen 造成递归闪退，v33 改为投递 .dat 给原生 import，
 # 不再需要任何 libc 钩子。
+#
+# v37：修 dstm_dat_unpack 只读 32 字节头（v36 读 48 → CBC 链断 → 解密不通过）。
+# v38d：诊断专用版 —— 编译配置与 v37 完全一致（仍只注册目录 4 条，不碰
+#   open/fopen/stat/lstat/access，避开 v29/v32 递归闪退）；只在 hook 里加了两段
+#   只读诊断：把内存虚拟 databundles/scripts.zip 流拷到
+#   Documents/DoNotStarveTogether/dstm_scripts_dump.zip，以及对 modinfo.lua 的
+#   多种路径形态做 access/stat/fopen/realpath 实测。不改任何既有行为。
 clang $COMMON -DCM_DIR_HOOKS=1 -DCM_FIX_ROOT_LEN=1 -c changmods.c -o changmods.o
 
 # 2) hook（ObjC runtime）—— 需要 -fobjc-arc
