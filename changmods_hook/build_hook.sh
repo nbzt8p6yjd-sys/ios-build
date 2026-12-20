@@ -29,7 +29,7 @@ COMMON="-arch arm64 -target arm64-apple-ios12.0 -isysroot $SDK -Os -g0"
 # 不再需要任何 libc 钩子。
 #
 # v37：修 dstm_dat_unpack 只读 32 字节头（v36 读 48 → CBC 链断 → 解密不通过）。
-# v38d：诊断专用版 —— 编译配置与 v37 完全一致（仍只注册目录 4 条，不碰
+v38d、v39：诊断 + 识别补齐 —— 编译配置与 v37 完全一致（仍只注册目录 4 条，不碰
 #   open/fopen/stat/lstat/access，避开 v29/v32 递归闪退）；只在 hook 里加了两段
 #   只读诊断：把内存虚拟 databundles/scripts.zip 流拷到
 #   Documents/DoNotStarveTogether/dstm_scripts_dump.zip，以及对 modinfo.lua 的
