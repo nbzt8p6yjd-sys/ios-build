@@ -72,3 +72,7 @@ echo "libs:"; otool -L ChangMods.dylib | grep -E 'libSystem|libmodmgr|Foundation
 codesign --force --sign - ChangMods.dylib || echo "codesign skipped"
 echo "=== final ==="
 ls -lh ChangMods.dylib
+# v43：删掉 v38d 的两个只读诊断（19MB 虚拟 scripts.zip 转储 + 路径探针），
+#   清掉用户设备上遗留的 dstm_scripts_dump.zip；修 manifest_cache 任务没 resume
+#   导致 Library/modmgr/manifest_cache.json 从未写出；library.json 键集对齐原版
+#   （中文名 / 12 位 uid / workshop-号，不再写 ws-… stem 那一把）。
