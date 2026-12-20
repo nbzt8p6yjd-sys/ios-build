@@ -1260,6 +1260,36 @@ static NSDictionary *dstm_fetch_dict(NSString *urlStr, NSInteger *statusOut) {
     return out;
 }
 
+/* v50: 读已装模组 modinfo.lua 的 version —— 只用于「同工坊号多条目」时确认本地装的是哪个变体 */
+static NSString *dstm_read_modinfo_version(NSString *dir) {
+    NSData *d = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"modinfo.lua"]];
+    if (!d) return nil;
+    NSString *t = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+    if (!t.length) return nil;
+    for (NSString *line in [t componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+        NSString *s = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if (![s hasPrefix:@"version"]) continue;
+        if (s.length > 7) {
+            unichar c7 = [s characterAtIndex:7];
+            if (c7 != ' ' && c7 != 9 && c7 != '=') continue;   /* 排除 api_version 等 */
+        }
+        NSUInteger n = s.length;
+        for (NSUInteger i = 7; i + 1 < n; i++) {
+            unichar q = [s characterAtIndex:i];
+            if (q == 0x22 || q == 0x27) {   /* " 或 ' */
+                for (NSUInteger k = i + 1; k < n; k++) {
+                    if ([s characterAtIndex:k] == q) {
+                        if (k > i + 1) return [s substringWithRange:NSMakeRange(i + 1, k - i - 1)];
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    return nil;
+}
+
 static void dstm_controlled_room_mods(id self, id cb, NSDictionary *m) {
     NSString *spec = [m[@"mods"] isKindOfClass:[NSString class]] ? m[@"mods"] : @"";
     dstm_log(@"cmd controlled_room_mods spec=%.140@", spec);
@@ -1339,11 +1369,25 @@ static void dstm_controlled_room_mods(id self, id cb, NSDictionary *m) {
             row[@"req_dir"] = ws;
             if (hitVer.length) row[@"ver"] = hitVer;
             if (hitName) resolved++;
-            if ([localDirs containsObject:ws]) {
+            /* v50: 房间带 @变体标签（如 @五穿）且同工坊号有多条目时，核对本地已装版本的 modinfo.version；
+               装错变体（比如 3322803908 装成普通版 1.0.50-mobile.18，房间要 1.0.50-mobile.18-ia19）
+               不能再算「已就绪」，要按「可下载」让用户一键补齐换回正确变体，否则进房卡死。 */
+            BOOL wrongVer = NO;
+            NSString *instVer = nil;
+            if (wantTag.length && hitVer.length && [localDirs containsObject:ws]) {
+                instVer = dstm_read_modinfo_version([dstm_mods_root() stringByAppendingPathComponent:ws]);
+                if (instVer.length && ![instVer isEqualToString:hitVer]) wrongVer = YES;
+            }
+            if (wrongVer) {
+                dstm_log(@"controlled_room_mods: %@ 本地版本 %@ ≠ 房间要求 %@，标记为需重新下载",
+                         ws, instVer, hitVer);
+            }
+            if ([localDirs containsObject:ws] && !wrongVer) {
                 row[@"status"] = dstm_is_disabled_dir(ws) ? @"disabled" : @"ready";
                 row[@"installed"] = @YES;
             } else if (hitStem) {
                 row[@"status"] = @"quark";   /* UI 里等价于"云端可下"，走 lib_download */
+                if (wrongVer) { row[@"have_ver"] = instVer; row[@"need_ver"] = hitVer; }
                 row[@"item"] = @{ @"n": hitName, @"mid": ws, @"u": hitStem,
                                   @"zp": hitStem, @"p": @"", @"src": @"cloud" };
             } else {
