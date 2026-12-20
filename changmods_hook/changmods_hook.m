@@ -77,6 +77,7 @@ static void dstm_register_mod_root(const char *tag);
 static int dstm_dat_magic_ok(NSString *path);
 static NSString *dstm_stage_dir(void);
 static void dstm_fetch_native_manifest(void);
+static void dstm_fetch_manifest_cache(void);
 static void dstm_try_bundle_mods(const char *tag);
 
 static void dstm_log_sha(const char *tag) {
@@ -245,6 +246,7 @@ static void dstm_fetch_manifest(NSString *expectDay, NSString *expectSig,
                  (unsigned long)data.length, day, (long)g_manifest_version,
                  (unsigned long)items.count, sig);
         dstm_fetch_native_manifest();
+        dstm_fetch_manifest_cache();
         done(YES, j, nil);
     });
 }
@@ -806,6 +808,37 @@ static int dstm_dat_unpack(NSString *dat, NSString *zipOut) {
 
 /* 原版 .modmgr/library.json 的键是「显示名 / 夸克uid / mid / 目录名」→ [目录名]。
  * 管理器就是靠它把已装模组和清单条目对应起来（原版样本 782 B 即此结构）。 */
+/* 从已落盘的 .dstm_cloud_manifest.json 里取该条目的 12 位夸克 uid。
+ * 原版 .modmgr/library.json 的键包含这个 uid（如 6e66fd03aefa），而 /api/game_mods
+ * 返回的 u 是服务端文件 stem，两者不同 —— 缺这把键，管理器就认不上清单条目。 */
+static NSString *dstm_manifest_uid(NSString *mid, NSString *name, NSString *stem) {
+    static NSMutableDictionary *g_uid_map = nil;
+    static NSString *g_uid_map_day = nil;
+    NSString *mp = [dstm_mods_dir() stringByAppendingPathComponent:@".dstm_cloud_manifest.json"];
+    NSData *d = [NSData dataWithContentsOfFile:mp];
+    NSDictionary *j = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+    NSArray *items = [j[@"items"] isKindOfClass:[NSArray class]] ? j[@"items"] : nil;
+    if (!g_uid_map) g_uid_map = [NSMutableDictionary dictionary];
+    if (items) {
+        NSString *day = [j[@"day"] isKindOfClass:[NSString class]] ? j[@"day"] : @"";
+        if (!g_uid_map_day || ![g_uid_map_day isEqualToString:day]) {
+            [g_uid_map removeAllObjects];
+            for (id it in items) {
+                if (![it isKindOfClass:[NSDictionary class]]) continue;
+                NSString *u = [it[@"u"] isKindOfClass:[NSString class]] ? it[@"u"] : @"";
+                if (u.length == 0 || u.length > 40) continue;
+                for (NSString *k in @[ it[@"mid"] ?: @"", it[@"n"] ?: @"", it[@"zp"] ?: @"", it[@"u"] ?: @"" ])
+                    if ([k isKindOfClass:[NSString class]] && k.length)
+                        g_uid_map[[k lowercaseString]] = u;
+            }
+            g_uid_map_day = day;
+        }
+    }
+    for (NSString *k in @[ mid ?: @"", name ?: @"", stem ?: @"" ])
+        if (k.length) { NSString *v = g_uid_map[[k lowercaseString]]; if (v) return v; }
+    return nil;
+}
+
 static void dstm_library_add(NSString *dirName, NSString *name, NSString *mid,
                              NSString *uid, NSString *stem) {
     NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/DoNotStarveTogether"];
@@ -853,8 +886,7 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
             if (![it isKindOfClass:[NSDictionary class]]) continue;
             NSDictionary *d = (NSDictionary *)it;
             NSString *zs = [d[@"zp"] isKindOfClass:[NSString class]] ? d[@"zp"] : @"";
-            NSString *um = [d[@"u"] isKindOfClass:[NSString class]] ? d[@"u"] : @"";
-            NSString *md = [d[@"mid"] isKindOfClass:[NSString class]] ? d[@"mid"] : @"";
+            NSString *um = [d[@"u"] isKindOfClass:[NSString class]] ? d[@"u"] : @"";            NSString *md = [d[@"mid"] isKindOfClass:[NSString class]] ? d[@"mid"] : @"";
             NSString *nm = [d[@"n"] isKindOfClass:[NSString class]] ? d[@"n"] : (zs.length ? zs : md);
             /* v22：下载标识依次试 zp(服务端真实文件 stem) > mid > u > n。
              * v21 只用 u，而清单条目的 u 是夸克 12 位 uid，必然 404。 */
@@ -939,7 +971,11 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
             }
             dstm_fix_single_root(dest);
             dstm_write_marker(dest, (usedId.length ? usedId : md), nm);
-            dstm_library_add(dirName, nm, md, um, stem);
+            NSString *muid = dstm_manifest_uid(md, nm, stem);
+            dstm_library_add(dirName, nm, md, (muid.length ? muid : um), stem);
+            /* 清单 uid（12 位）和目录 u 不同时两把都写，跟原版 library.json 键集对齐 */
+            if (muid.length && um.length && ![muid isEqualToString:um])
+                dstm_library_add(dirName, nm, md, um, stem);
             [okNames addObject:nm];
             double doneFrac = total ? ((double)idx / (double)total) : 1.0;
             if (doneFrac > 0.98) doneFrac = 0.98;
@@ -964,6 +1000,7 @@ static void dstm_lib_download(id self, id cb, NSDictionary *msg) {
                 dstm_log(@"lib_download done: %@ （%lu 个已解密装入 mods/，library.json 已更新）",
                          okNames, (unsigned long)okNames.count);
                 dstm_fetch_native_manifest();
+                dstm_fetch_manifest_cache();
                 dstm_reply(self, cb, @{@"ok": @YES, @"installed": okNames,
                                        @"cancelled": @(g_cancel_download != 0)});
                 /* v36：不再转交原生 import —— 原生 import 是"从文件App导入"
@@ -1571,6 +1608,58 @@ static void dstm_try_bundle_mods(const char *tag) {
     dstm_log(@"[bundle:%s] 复核 stat=%d 条目=%lu 首个=%@ modinfo=%d", tag, dirOK,
              (unsigned long)now.count, first ?: @"-",
              probe ? (int)[fm fileExistsAtPath:probe] : 0);
+}
+
+/* v39：把原生清单明文落到原版同一个位置 Library/modmgr/manifest_cache.json。
+ * 原版那个“识别每日清单”的长弹窗读的就是它；我们接管 auth_sync 后从来没写过。 */
+static void dstm_fetch_manifest_cache(void) {
+    /* 同一份缓存 6 小时内不重拉（check_updates 很频繁） */
+    NSString *mm0 = [[NSHomeDirectory() stringByAppendingPathComponent:@"Library/modmgr"] stringByStandardizingPath];
+    NSString *fp0 = [mm0 stringByAppendingPathComponent:@"manifest_cache.json"];
+    NSDictionary *ex = [[NSFileManager defaultManager] attributesOfItemAtPath:fp0 error:nil];
+    NSDate *mt = [ex[NSFileModificationDate] isKindOfClass:[NSDate class]] ? ex[NSFileModificationDate] : nil;
+    if (mt && ([NSDate date].timeIntervalSince1970 - mt.timeIntervalSince1970) < 6 * 3600) {
+        dstm_log(@"manifest_cache \u4ecd\u662f 6h \u5185\u7684\u65b0\u9c9c\u526f\u672c\uff0c\u8df3\u8fc7\u91cd\u62c9");
+        return;
+    }
+    NSString *url = [NSString stringWithFormat:@"%@/api/game_manifest.json%@", kBase, dstm_tok_query()];
+    NSURL *u = [NSURL URLWithString:url];
+    if (!u) { dstm_log(@"manifest_cache: bad url"); return; }
+    NSURLRequest *req = [NSURLRequest requestWithURL:u
+                                   cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                               timeoutInterval:60];
+    NSURLSession *ses = [NSURLSession sessionWithConfiguration:
+                            [NSURLSessionConfiguration ephemeralSessionConfiguration]];
+    [ses dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSInteger st = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
+        if (err || st != 200 || data.length < 64) {
+            dstm_log(@"manifest_cache FAILED status=%ld err=%@ len=%lu",
+                     (long)st, err.localizedDescription ?: @"-", (unsigned long)data.length);
+            return;
+        }
+        /* \u53ea\u63a5\u542b items \u6570\u7ec4\u7684 JSON \u5bf9\u8c61\uff0c\u907f\u514d\u628a\u9519\u8bef\u9875\u5199\u8fdb\u53bb */
+        id top = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![top isKindOfClass:[NSDictionary class]]) {
+            dstm_log(@"manifest_cache \u4e0d\u662f JSON \u5bf9\u8c61\uff0c\u4e22\u5f03");
+            return;
+        }
+        NSDictionary *obj = (NSDictionary *)top;
+        if (![obj[@"items"] isKindOfClass:[NSArray class]]) {
+            dstm_log(@"manifest_cache \u7f3a items \u6570\u7ec4\uff0c\u4e22\u5f03");
+            return;
+        }
+        NSArray *arr = (NSArray *)obj[@"items"];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        [fm createDirectoryAtPath:mm0 withIntermediateDirectories:YES attributes:nil error:nil];
+        NSError *we = nil;
+        if ([data writeToFile:fp0 options:NSDataWritingAtomic error:&we]) {
+            dstm_log(@"manifest_cache saved: %lu B -> Library/modmgr/manifest_cache.json (items=%lu updated=%@)",
+                     (unsigned long)data.length, (unsigned long)arr.count,
+                     [obj[@"updated_at"] isKindOfClass:[NSString class]] ? obj[@"updated_at"] : @"-");
+        } else {
+            dstm_log(@"manifest_cache \u5199\u5165\u5931\u8d25: %@", we.localizedDescription);
+        }
+    }];
 }
 
 static void dstm_fetch_native_manifest(void) {
